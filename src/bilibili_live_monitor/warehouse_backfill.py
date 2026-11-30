@@ -4,18 +4,24 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import math
 import os
 import time
+from bisect import bisect_right
+from contextlib import ExitStack, closing
 from copy import deepcopy
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from .activity_summary import gift_observations, summarize_gifters
-from .gift_value import value_fields
+from .gift_value import gift_text, value_fields
 from .live_share import atomic_json
-from .live_share_control import load_config, source_at_cutoff, verify_snapshot
+from .live_share_control import load_config, state_at_cutoff
+from .live_share_control import verify_snapshot as _native_verify_snapshot
 from .session_snapshot import write_snapshot
-from .time_utils import epoch
+from .session_source import scope_source
+from .time_utils import epoch, iso
 from .warehouse import (
     _compute_session_key,
     assert_distinct_warehouse_path,
@@ -23,6 +29,7 @@ from .warehouse import (
     open_readonly_sqlite,
     utc_now_iso,
 )
+from .warehouse_freshness import Freshness, digest, encoded, trace, write_private_json
 from .warehouse_protocol import (
     clean_uname,
     extract_raw_gift_clues,
@@ -31,36 +38,61 @@ from .warehouse_protocol import (
 )
 
 _ARTIFACT_NAMES = ('public/index.html', 'public/snapshot.json', 'annotations.json', 'verified_songs.json')
+_BASIS_FILES = (*_ARTIFACT_NAMES, 'config.json', 'state.json', 'workflow.json', 'navigation.json')
+verify_snapshot = partial(_native_verify_snapshot, validation_only=True)
 
 
-def _load_identity_dictionary(warehouse_path: Path) -> tuple[dict[int, str | None], dict[str, int], dict[str, int]]:
+def _read_identity_dictionary(wh, *, include_crc=True):
     users_by_uid: dict[int, str | None] = {}
     uid_by_md5: dict[str, int] = {}
     uid_by_unique_face: dict[str, int] = {}
-    with open_readonly_sqlite(warehouse_path) as wh:
+    uids_by_crc32: dict[str, list[int]] = {}
+    columns = {row[1] for row in wh.execute('PRAGMA table_info(dim_users)')} if include_crc else ()
+    crc_column = 'uid_crc32' if 'uid_crc32' in columns else 'NULL'
+    for uid, md5_val, crc_val, uname in wh.execute(
+        f'SELECT uid, uid_md5, {crc_column}, latest_uname FROM dim_users ORDER BY uid'
+    ):
+        u_int = int(uid)
+        clean = clean_uname(uname) if uname and not is_masked_name(uname) else None
+        users_by_uid[u_int] = clean
+        if isinstance(md5_val, str) and md5_val:
+            uid_by_md5[md5_val] = u_int
+        if isinstance(crc_val, str) and crc_val:
+            uids_by_crc32.setdefault(crc_val.lower(), []).append(u_int)
+    for sha1, uid in wh.execute('SELECT face_sha1, uid FROM v_unique_face_uid'):
+        if isinstance(sha1, str) and sha1:
+            uid_by_unique_face[sha1] = int(uid)
+    return users_by_uid, uid_by_md5, uid_by_unique_face, uids_by_crc32
+
+
+def _load_identity_dictionary(path):
+    with closing(open_readonly_sqlite(path)) as wh:
         wh.execute('BEGIN')
-        for uid, md5_val, uname in wh.execute('SELECT uid, uid_md5, latest_uname FROM dim_users'):
-            u_int = int(uid)
-            clean = clean_uname(uname) if uname and not is_masked_name(uname) else None
-            users_by_uid[u_int] = clean
-            if isinstance(md5_val, str) and md5_val:
-                uid_by_md5[md5_val] = u_int
-        for sha1, uid in wh.execute('SELECT face_sha1, uid FROM v_unique_face_uid'):
-            if isinstance(sha1, str) and sha1:
-                uid_by_unique_face[sha1] = int(uid)
-    return users_by_uid, uid_by_md5, uid_by_unique_face
+        return _read_identity_dictionary(wh, include_crc=False)[:3]
 
 
 def _load_blind_box_assignments(
     warehouse_path: Path, config: dict[str, Any], cutoff: float,
 ) -> dict[tuple[str, int], int] | None:
     """看板只复用数仓已归属结果；通过原始包 ID 还原看板使用的交易键。"""
-    db_path = Path(config['database']).resolve()
-    with open_readonly_sqlite(warehouse_path) as wh:
-        rows = wh.execute('''
-            SELECT source_ref, resolved_uid, start_ts, cutoff_ts FROM v_resolved_events JOIN dim_sessions USING(session_key)
-             WHERE session_key=? AND source_db_path=? AND resolution_basis='blind_box_rank_window'
-        ''', (_compute_session_key(config), str(db_path))).fetchall()
+    with closing(open_readonly_sqlite(warehouse_path)) as wh, closing(open_readonly_sqlite(Path(config['database']))) as db:
+        with wh, db:
+            return _blind_box_assignments(wh, db, config, cutoff)
+
+
+def _blind_box_assignments(wh, db, config, cutoff, *, prefilter=False):
+    scope = (_compute_session_key(config), str(Path(config['database']).resolve()))
+    # 没有推断候选时不展开需要全局头像聚合的视图。
+    if prefilter and not wh.execute('''
+        SELECT 1 FROM fact_events JOIN dim_sessions USING(session_key)
+        WHERE session_key=? AND source_db_path=? AND inference_method='blind_box_rank_window'
+          AND inferred_uid IS NOT NULL LIMIT 1
+    ''', scope).fetchone():
+        return {}
+    rows = wh.execute('''
+        SELECT source_ref, resolved_uid, start_ts, cutoff_ts FROM v_resolved_events JOIN dim_sessions USING(session_key)
+        WHERE session_key=? AND source_db_path=? AND resolution_basis='blind_box_rank_window'
+    ''', scope).fetchall()
     if not rows:
         return {}
     refs = {}
@@ -72,13 +104,12 @@ def _load_blind_box_assignments(
             raise ValueError('盲盒归因来源必须为原始礼物包')
         refs[(int(raw_id), int(index))] = uid
     raw = []
-    with open_readonly_sqlite(db_path) as db:
-        for raw_id in sorted({rid for rid, _ in refs}):
-            row = db.execute('SELECT id, received_utc, command, data FROM raw_events WHERE id=? AND room_id=?',
-                             (raw_id, str(config['room_id']))).fetchone()
-            if row is None:
-                raise ValueError('盲盒原始包缺失')
-            raw.append((*row[:3], json.loads(row[3])))
+    for raw_id in sorted({rid for rid, _ in refs}):
+        row = db.execute('SELECT id, received_utc, command, data FROM raw_events WHERE id=? AND room_id=?',
+                         (raw_id, str(config['room_id']))).fetchone()
+        if row is None:
+            raise ValueError('盲盒原始包缺失')
+        raw.append((*row[:3], json.loads(row[3])))
     assignments = {}
     for clue in extract_raw_gift_clues(raw)['all_gifts']:
         uid = refs.pop((clue['raw_id'], clue['batch_index']), None)
@@ -233,16 +264,179 @@ def overlay_archive_gift_identities(source, warehouse_path, windows):
         part = parts.get(window_index(row[0]))
         if part and part['needs_overlay']:
             part['raw'].append(row)
-    dictionary = _load_identity_dictionary(warehouse_path)
+    names, md5, faces = _load_identity_dictionary(warehouse_path)
     for part in parts.values():
         if part['needs_overlay']:
             indices = part['indices']
             resolved, _ = overlay_session_gift_identities(
-                {'items': [items[index] for index in indices], 'raw': part['raw']}, *dictionary,
+                {'items': [items[index] for index in indices], 'raw': part['raw']}, names, md5, faces,
             )
             for index, row in zip(indices, resolved['items'], strict=True):
                 items[index] = row
     return {**source, 'items': items}
+
+
+_FULL_DICT_CACHE: dict[
+    tuple[str, int, int, int],
+    tuple[dict[int, str | None], dict[str, int], dict[str, int], dict[str, list[int]]],
+] = {}
+
+
+def _load_full_identity_dictionary(
+    warehouse_path: Path,
+) -> tuple[dict[int, str | None], dict[str, int], dict[str, int], dict[str, list[int]]]:
+    resolved = warehouse_path.resolve()
+    st = resolved.stat()
+    wal = resolved.with_name(resolved.name + '-wal')
+    try:
+        wal_st = wal.stat()
+        wal_sig = (wal_st.st_mtime_ns, wal_st.st_size)
+    except OSError:
+        wal_sig = (0, 0)
+    cache_key = (str(resolved), st.st_mtime_ns, wal_sig[0], wal_sig[1])
+    cached = _FULL_DICT_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    with closing(open_readonly_sqlite(resolved)) as wh:
+        wh.execute('BEGIN')
+        names, md5, faces, crc = _read_identity_dictionary(wh)
+    result = (names, {key.lower(): uid for key, uid in md5.items()}, faces, crc)
+    _FULL_DICT_CACHE.clear()
+    _FULL_DICT_CACHE[cache_key] = result
+    return result
+
+
+def _is_valid_crc32(value: str) -> bool:
+    return len(value) == 8 and value != '00000000' and all(c in '0123456789abcdef' for c in value)
+
+
+def _is_mystery_danmaku_info(info: list[Any]) -> bool:
+    if not info or not isinstance(info[0], list) or len(info[0]) <= 15 or not isinstance(info[0][15], dict):
+        return False
+    user = info[0][15].get('user')
+    if isinstance(user, dict):
+        base = user.get('base')
+        if isinstance(base, dict) and base.get('is_mystery'):
+            return True
+    extra_raw = info[0][15].get('extra')
+    if isinstance(extra_raw, str) and '"is_mystery":true' in extra_raw.replace(' ', ''):
+        return True
+    return False
+
+
+def overlay_session_danmaku_identities(
+    source: dict[str, Any],
+    users_by_uid: dict[int, str | None],
+    uids_by_crc32: dict[str, list[int]],
+) -> tuple[dict[str, Any], dict[str, int]]:
+    """在内存副本上用全局 CRC32 字典消解匿名弹幕事件，绝不改动源数据。"""
+    import hashlib
+
+    clues_by_source_key: dict[str, tuple[str, bool]] = {}
+    clues_by_ts_text: dict[tuple[int, str], list[str]] = {}
+    for entry in source.get('raw', []):
+        if not isinstance(entry, (list, tuple)) or len(entry) < 3:
+            continue
+        received_utc, cmd, payload = entry[0], entry[1], entry[2]
+        if not str(cmd or '').startswith('DANMU_MSG') or not isinstance(payload, dict):
+            continue
+        info = payload.get('info')
+        if not isinstance(info, list) or len(info) < 3 or not isinstance(info[0], list):
+            continue
+        is_mystery = _is_mystery_danmaku_info(info)
+        crc = str(info[0][7]).lower() if len(info[0]) > 7 and info[0][7] else ''
+        if not _is_valid_crc32(crc):
+            crc = ''
+        skey = hashlib.sha256(json.dumps(info, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+        if crc or is_mystery:
+            clues_by_source_key[skey] = (crc, is_mystery)
+        # Fallback bucket: only include unresolved (uid == 0), non-mystery packets so resolved users cannot contaminate
+        raw_uid = pos_int(info[2][0]) if isinstance(info[2], list) and info[2] else None
+        if crc and not is_mystery and not raw_uid:
+            text = str(info[1])
+            ts_raw = info[0][4] if len(info[0]) > 4 and isinstance(info[0][4], (int, float)) else 0
+            if ts_raw > 10**11:
+                ts_sec = int(ts_raw // 1000)
+            elif ts_raw > 0:
+                ts_sec = int(ts_raw)
+            else:
+                ts_sec = int(epoch(received_utc))
+            clues_by_ts_text.setdefault((ts_sec, text), []).append(crc)
+
+    counters = {'resolved_uid_danmaku': 0, 'ambiguous_danmaku': 0, 'untouched_danmaku': 0}
+    new_items = []
+    for kind, at_utc, raw_data in source.get('items', []):
+        if (kind != 'danmaku' or not isinstance(raw_data, dict)
+                or raw_data.get('identity_status') != 'unresolved'
+                or raw_data.get('sender_hidden')):
+            new_items.append((kind, at_utc, raw_data))
+            continue
+        data = dict(raw_data)
+        crc = None
+        is_mystery = False
+        skey = data.get('source_key')
+        if isinstance(skey, str) and skey in clues_by_source_key:
+            crc, is_mystery = clues_by_source_key[skey]
+        else:
+            text = str(data.get('text') or '')
+            ts_sec = int(epoch(at_utc))
+            for delta in (0, -1, 1, -2, 2):
+                bucket = clues_by_ts_text.get((ts_sec + delta, text))
+                if bucket:
+                    crc = bucket.pop(0)
+                    break
+        if is_mystery or not crc:
+            counters['untouched_danmaku'] += 1
+            new_items.append((kind, at_utc, data))
+            continue
+        cands = list(uids_by_crc32.get(crc, ()))
+        author_raw = str(data.get('author') or '').strip()
+        if cands and author_raw and not author_raw.startswith('*'):
+            prefix = author_raw.split('*')[0]
+            if prefix:
+                filtered = [
+                    u for u in cands
+                    if not users_by_uid.get(u) or (users_by_uid.get(u) or '').startswith(prefix)
+                ]
+                cands = filtered
+        if len(cands) == 1:
+            resolved_uid = cands[0]
+            data.pop('analysis_identity_basis', None)
+            data['sender_uid'] = str(resolved_uid)
+            data['identity_status'] = 'uid'
+            data['sender_hidden'] = False
+            clean = users_by_uid.get(resolved_uid)
+            if clean and (not author_raw or is_masked_name(author_raw)):
+                data['author'] = clean
+            counters['resolved_uid_danmaku'] += 1
+        elif len(cands) > 1:
+            counters['ambiguous_danmaku'] += 1
+        else:
+            counters['untouched_danmaku'] += 1
+        new_items.append((kind, at_utc, data))
+    return {**source, 'items': new_items}, counters
+
+
+def overlay_session_identities_from_warehouse(
+    source: dict[str, Any],
+    warehouse_path: Path,
+    *,
+    config: dict[str, Any] | None = None,
+    cutoff: float | None = None,
+) -> tuple[dict[str, Any], dict[str, int]]:
+    """同时对匿名场次的礼物（MD5/头像/盲盒）与弹幕（CRC32）做全局数仓身份消解。"""
+    users_by_uid, uid_by_md5, uid_by_unique_face, uids_by_crc32 = _load_full_identity_dictionary(warehouse_path)
+    blind_box = None
+    if config is not None and cutoff is not None:
+        try:
+            blind_box = _load_blind_box_assignments(warehouse_path, config, cutoff)
+        except Exception:
+            blind_box = None
+    resolved, gift_counters = overlay_session_gift_identities(
+        source, users_by_uid, uid_by_md5, uid_by_unique_face, blind_box_assignments=blind_box,
+    )
+    resolved, dm_counters = overlay_session_danmaku_identities(resolved, users_by_uid, uids_by_crc32)
+    return resolved, {**gift_counters, **dm_counters}
 
 
 def _recompute_summaries(
@@ -297,13 +491,124 @@ def _atomic_write_bytes(path: Path, content: bytes) -> None:
     tmp.replace(path)
 
 
+_GIFT_RAW_COMMANDS = ('COMBO_SEND', 'ONLINE_RANK_V3', 'SEND_GIFT', 'SEND_GIFT_V2',
+                      'GUARD_BUY', 'SUPER_CHAT_MESSAGE', 'USER_TOAST_MSG_V2')
+
+
+class _SummaryInput:
+    """同一 SQLite 读快照供轻量指纹和冷路径取数使用，不读取 ASR/音频。"""
+
+    def __init__(self, db, config, cutoff, linked):
+        self.db = db
+        self.params = (str(config['room_id']), config['start_utc'])
+        self.cutoff = cutoff
+        self.linked = linked
+        self.tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        probe = self._rows('timeline', 'at_utc', 'kind', " AND kind='gift'", bounded=True, payload="''", ordered=False)
+        with closing(probe):
+            self.has_gift = next(probe, None) is not None
+
+    def _rows(self, table, at, field, extra='', *, bounded, payload='data', ordered=True):
+        if table not in self.tables:
+            return
+        sql = (f'SELECT id,{at},{field},CAST(({payload}) AS BLOB) FROM {table}'
+               f' WHERE room_id=? AND {at}>=? AND {at}<?{extra}')
+        params = (*self.params, '9999')
+        if bounded:
+            # SQLite 日期只做保守预筛；epoch 最终判断（含截止点及带时区偏移的旧数据）。
+            sql += f' AND (julianday({at}) IS NULL OR julianday({at}) <= julianday(?))'
+            params += (iso(self.cutoff + 1),)
+        if ordered:
+            # 配合采集库 (room_id, time, id) 索引；冷路径再恢复业务要求的插入顺序。
+            sql += f' ORDER BY {at},id'
+        for row in self.db.execute(sql, params):
+            if not bounded or epoch(row[1]) <= self.cutoff:
+                yield row
+
+    def rows(self):
+        if not self.has_gift:
+            return
+        raw_filter = " AND (command IS NULL OR command='' OR command IN (" + ','.join(
+            "'" + cmd + "'" for cmd in _GIFT_RAW_COMMANDS) + ')'
+        if self.linked:
+            raw_filter += " OR substr(command,1,9)='DANMU_MSG'"
+        yield 'raw', self._rows('raw_events', 'received_utc', 'command', raw_filter + ')', bounded=not self.linked)
+        # 非礼物只给礼物提供 UID/昵称回退；仅待消解弹幕需要原文做 CRC32 匹配。
+        # 用 -> 保留 JSON 布尔/数字/字符串类型（json_extract 会将布尔变成数字）。
+        use_full = "kind='gift'"
+        relevant = (" OR data -> '$.sender_uid' NOT IN ('null','false','0','\"\"')"
+                    " OR data -> '$.gift.sender_uid' NOT IN ('null','false','0','\"\"')")
+        if self.linked:
+            unresolved = "data ->> '$.identity_status'='unresolved'"
+            use_full += f" OR (kind='danmaku' AND {unresolved})"
+            relevant += f' OR {unresolved}'
+        payload = f'''CASE WHEN {use_full} THEN data ELSE json_object(
+            'identity_status', data -> '$.identity_status', 'sender_hidden', data -> '$.sender_hidden',
+            'sender_uid', data -> '$.sender_uid', 'author', data -> '$.author',
+            'gift', json_object('sender_uid', data -> '$.gift.sender_uid')) END'''
+        yield 'items', self._rows('timeline', 'at_utc', 'kind', " AND (kind='gift'" + relevant + ')',
+                                  bounded=not self.linked, payload=payload)
+
+    def fingerprint(self):
+        result = hashlib.sha256()
+        for group, rows in self.rows():
+            result.update(group.encode() + b'\0')
+            for ident, at, kind, payload in rows:
+                result.update(encoded([ident, at, kind, len(payload)]) + b'\0')
+                result.update(payload)
+        return result.hexdigest()
+
+    def source(self):
+        source = {'raw': [], 'items': [], 'segments': []}
+        for group, rows in self.rows():
+            for ident, at, kind, payload in sorted(rows):
+                data = json.loads(payload)
+                if group == 'raw':
+                    source[group].append((at, kind, data))
+                else:
+                    data['_record_id'] = ident
+                    if kind == 'gift' and isinstance(data.get('gift'), dict):
+                        data['text'] = gift_text(data['gift'], data.get('text', ''))
+                    source[group].append((kind, at, data))
+        return source
+
+
+def _file_digest(path):
+    try:
+        with path.open('rb') as handle:
+            return hashlib.file_digest(handle, 'sha256').hexdigest()
+    except FileNotFoundError:
+        return None
+
+
+def _artifact_basis(session_dir):
+    return {name: _file_digest(session_dir / name) for name in _BASIS_FILES}
+
+
+class _ReadRun:
+    def __init__(self, stack, warehouse_path):
+        self.stack = stack
+        self.warehouse_path = warehouse_path.resolve()
+        self.readers = {}
+        self.wh, self.maps, _ = self.reader(self.warehouse_path)
+
+    def reader(self, path):
+        path = path.resolve()
+        if path not in self.readers:
+            wh = self.stack.enter_context(closing(open_readonly_sqlite(path)))
+            wh.execute('BEGIN')
+            names, md5, faces, crc = _read_identity_dictionary(wh)
+            self.readers[path] = (wh, (names, md5, faces),
+                                  (names, {key.lower(): uid for key, uid in md5.items()}, faces, crc))
+        return self.readers[path]
+
+
 def _process_single_session(
     session_dir: Path,
-    warehouse_path: Path,
-    users_by_uid: dict[int, str | None],
-    uid_by_md5: dict[str, int],
-    uid_by_unique_face: dict[str, int],
+    run: _ReadRun,
+    *,
     execute: bool,
+    freshness: Freshness | None,
 ) -> dict[str, Any]:
     wf_path = session_dir / 'workflow.json'
     cfg_path = session_dir / 'config.json'
@@ -325,78 +630,104 @@ def _process_single_session(
     if not (snap_path.is_file() and html_path.is_file() and state_path.is_file()):
         return {'status': 'skipped_missing_files'}
 
-    config = load_config(cfg_path)
-    assert_distinct_warehouse_path(warehouse_path, [Path(config['database'])])
-    workspace = Path(config['workspace'])
-
-    _, cutoff, source = source_at_cutoff(config)
-    existing_snapshot = json.loads(snap_path.read_text())
-    blind_box_assignments = _load_blind_box_assignments(warehouse_path, config, cutoff)
-    if blind_box_assignments is None:
-        return {'status': 'skipped_warehouse_window_mismatch', 'session': session_dir.name}
-
-    resolved_source, counters = overlay_session_gift_identities(
-        source, users_by_uid, uid_by_md5, uid_by_unique_face,
-        blind_box_assignments,
-    )
-    new_gift_summary, new_activity_summary = _recompute_summaries(existing_snapshot, resolved_source, cutoff)
-
-    expected_count = (existing_snapshot.get('session_summary') or {}).get('gift_count')
-    actual_count = sum(row['gift_count'] for row in new_gift_summary)
-    if expected_count is not None and actual_count != expected_count:
-        raise ValueError(f'回填后礼物件数不守恒：期望 {expected_count}，实际 {actual_count}')
-
-    if (new_gift_summary == existing_snapshot.get('gift_summary')
-            and new_activity_summary == existing_snapshot.get('activity_summary')):
-        return {'status': 'unchanged', 'session': session_dir.name}
-
-    skey = str(config.get('workflow_key') or session_dir.name)
-    change_detail = {
-        'session_key': skey,
-        'room_id': str(config['room_id']),
-        'gift_summary_rows_before': len(existing_snapshot.get('gift_summary', [])),
-        'gift_summary_rows_after': len(new_gift_summary),
-        **counters,
-    }
-
-    if not execute:
-        return {'status': 'would_update', **change_detail}
-
-    with (workspace / 'workflow.lock').open('a') as wf_lock, (workspace / 'publisher.lock').open('a') as pub_lock:
-        try:
-            fcntl.flock(wf_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fcntl.flock(pub_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return {'status': 'skipped_locked', 'session_key': skey}
-
+    with ExitStack() as locks:
+        if execute:
+            try:
+                for filename in ('workflow.lock', 'publisher.lock'):
+                    path = session_dir / filename
+                    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+                    locks.callback(os.close, fd)
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return {'status': 'skipped_locked'}
+        if not all(path.is_file() for path in (wf_path, cfg_path, snap_path, html_path, state_path)):
+            return {'status': 'skipped_state_changed'}
+        if (session_dir / 'public').is_symlink() or any(
+            (session_dir / name).is_symlink() for name in (*_BASIS_FILES, 'identity_backfill_history.jsonl')
+        ):
+            return {'status': 'skipped_workspace_mismatch'}
+        files = _artifact_basis(session_dir) if freshness else None
         old_wf_bytes = wf_path.read_bytes()
         wf_locked = json.loads(old_wf_bytes)
-        cfg_locked = json.loads(cfg_path.read_text())
-        if wf_locked.get('stage') != 'completed' or cfg_locked.get('local_only') is not True:
-            return {'status': 'skipped_state_changed', 'session_key': skey}
+        config = load_config(cfg_path)
+        if wf_locked.get('stage') != 'completed' or config.get('local_only') is not True:
+            return {'status': 'skipped_state_changed'}
+        workspace = Path(config['workspace']).resolve()
+        if workspace != session_dir.resolve():
+            return {'status': 'skipped_workspace_mismatch'}
+        db_path = Path(config['database']).resolve()
+        assert_distinct_warehouse_path(run.warehouse_path, [db_path])
+        linked_path = Path(config['warehouse_database']).resolve() if config.get('warehouse_database') else None
+        linked_maps = ()
+        if linked_path is not None and linked_path.is_file():
+            assert_distinct_warehouse_path(linked_path, [db_path])
+            _, _, linked_maps = run.reader(linked_path)
+        maps = (*run.maps, *linked_maps)
+        _, cutoff = state_at_cutoff(config)
+        with closing(open_readonly_sqlite(db_path)) as db:
+            db.execute('PRAGMA temp_store=MEMORY')
+            db.execute('BEGIN')
+            assignments = _blind_box_assignments(run.wh, db, config, cutoff, prefilter=True)
+            if assignments is None:
+                return {'status': 'skipped_warehouse_window_mismatch'}
+            inputs = _SummaryInput(db, config, cutoff, bool(linked_maps))
+            basis = {
+                'files': files, 'source': inputs.fingerprint(), 'cutoff': cutoff,
+                'linked': bool(linked_maps), 'blind': hashlib.sha256(encoded(sorted(assignments.items()))).hexdigest(),
+            } if freshness else None
+            if freshness and freshness.matches(workspace, basis, maps):
+                return {'status': 'fresh'}
+            source = inputs.source()
 
+        tracked, accesses = trace(maps) if freshness else (maps, None)
+        if linked_maps and any(item.get('identity_status') == 'unresolved' for _, _, item in source['items']):
+            # 与 read_session_source 一样先叠加再裁剪；后续证据可能参与旧礼物推断。
+            names, md5, faces, crc = tracked[3:]
+            source, _ = overlay_session_gift_identities(source, names, md5, faces)
+            source, _ = overlay_session_danmaku_identities(source, names, crc)
+        source = scope_source(source, config['start_utc'], cutoff)
+        resolved, counters = overlay_session_gift_identities(source, *tracked[:3], assignments)
         old_snap_bytes = snap_path.read_bytes()
+        locked_snapshot = json.loads(old_snap_bytes)
+        locked_gift_summary, locked_activity_summary = _recompute_summaries(locked_snapshot, resolved, cutoff)
+        expected_count = (locked_snapshot.get('session_summary') or {}).get('gift_count')
+        actual_count = sum(row['gift_count'] for row in locked_gift_summary)
+        if expected_count is not None and actual_count != expected_count:
+            raise ValueError(f'回填后礼物件数不守恒：期望 {expected_count}，实际 {actual_count}')
+
+        def remember(expected_files):
+            if freshness:
+                after = _artifact_basis(workspace)
+                if after == expected_files:
+                    freshness.remember(workspace, {**basis, 'files': after}, maps, accesses)
+
+        if (locked_gift_summary == locked_snapshot.get('gift_summary')
+                and locked_activity_summary == locked_snapshot.get('activity_summary')):
+            if execute and freshness:
+                if not verify_snapshot(config).get('valid'):
+                    return {'status': 'skipped_unverified', 'recomputed': True}
+                remember(files)
+            return {'status': 'unchanged', 'recomputed': True}
+
+        change_detail = {
+            'session_key': str(config.get('workflow_key') or session_dir.name),
+            'room_id': str(config['room_id']),
+            'gift_summary_rows_before': len(locked_snapshot.get('gift_summary', [])),
+            'gift_summary_rows_after': len(locked_gift_summary),
+            **counters,
+        }
+        if not execute:
+            return {'status': 'would_update', 'recomputed': True, **change_detail}
         old_html_bytes = html_path.read_bytes()
         history_path = workspace / 'identity_backfill_history.jsonl'
         old_history_bytes = history_path.read_bytes() if history_path.is_file() else None
-        locked_snapshot = json.loads(old_snap_bytes)
-
-        locked_config = load_config(cfg_path)
-        _, locked_cutoff, locked_source = source_at_cutoff(locked_config)
-        locked_assignments = _load_blind_box_assignments(warehouse_path, locked_config, locked_cutoff)
-        if locked_assignments is None:
-            return {'status': 'skipped_warehouse_window_mismatch', 'session': session_dir.name}
-        locked_resolved, locked_counters = overlay_session_gift_identities(
-            locked_source, users_by_uid, uid_by_md5, uid_by_unique_face,
-            locked_assignments,
+        temp_paths = (
+            html_path.with_suffix('.html.tmp'), snap_path.with_suffix('.json.tmp'),
+            history_path.with_suffix('.jsonl.atomic.tmp'), wf_path.with_suffix('.json.tmp'),
+            *(p.with_suffix(p.suffix + '.atomic.tmp') for p in (html_path, snap_path, wf_path)),
         )
-        locked_gift_summary, locked_activity_summary = _recompute_summaries(
-            locked_snapshot, locked_resolved, locked_cutoff
-        )
-        if (locked_gift_summary == locked_snapshot.get('gift_summary')
-                and locked_activity_summary == locked_snapshot.get('activity_summary')):
-            return {'status': 'unchanged', 'session': session_dir.name}
-
+        if any(p.is_symlink() or (p.exists() and (not p.is_file() or p.stat().st_nlink != 1)) for p in temp_paths):
+            return {'status': 'skipped_workspace_mismatch', 'recomputed': True}
         before_sha = {
             'public/snapshot.json': hashlib.sha256(old_snap_bytes).hexdigest(),
             'public/index.html': hashlib.sha256(old_html_bytes).hexdigest(),
@@ -414,7 +745,7 @@ def _process_single_session(
                 temporary_suffix='.html.tmp',
             )
 
-            verification = verify_snapshot(locked_config)
+            verification = verify_snapshot(config)
             if not verification.get('valid'):
                 raise ValueError(f"回填快照未通过原生校验：{verification.get('errors')}")
 
@@ -425,13 +756,9 @@ def _process_single_session(
 
             audit_entry = {
                 'updated_at_utc': utc_now_iso(),
-                'session_key': skey,
-                'room_id': str(config['room_id']),
                 'before_sha256': before_sha,
                 'after_sha256': after_sha,
-                'gift_summary_rows_before': len(locked_snapshot.get('gift_summary', [])),
-                'gift_summary_rows_after': len(locked_gift_summary),
-                **locked_counters,
+                **change_detail,
             }
             encoded_line = (json.dumps(audit_entry, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8')
             _atomic_write_bytes(history_path, (old_history_bytes or b'') + encoded_line)
@@ -440,12 +767,7 @@ def _process_single_session(
             atomic_json(wf_path, wf_locked)
         except BaseException as exc:
             # 全链路异常恢复：任何中间步骤失败均还原页面、审计日志与 workflow.json
-            for tmp_candidate in (
-                public_dir / 'index.html.tmp',
-                public_dir / 'snapshot.json.tmp',
-                history_path.with_suffix(history_path.suffix + '.atomic.tmp'),
-                wf_path.with_suffix(wf_path.suffix + '.tmp'),
-            ):
+            for tmp_candidate in temp_paths:
                 tmp_candidate.unlink(missing_ok=True)
             _atomic_write_bytes(snap_path, old_snap_bytes)
             _atomic_write_bytes(html_path, old_html_bytes)
@@ -458,7 +780,9 @@ def _process_single_session(
                 raise
             raise ValueError(f'回填执行失败，已自动回滚：{type(exc).__name__}: {exc}') from exc
 
-        return {'status': 'updated', **audit_entry}
+        if freshness:
+            remember({**files, **after_sha, 'workflow.json': _file_digest(wf_path)})
+        return {'status': 'updated', 'recomputed': True, **audit_entry}
 
 
 def backfill_local_pages(
@@ -466,43 +790,111 @@ def backfill_local_pages(
     session_roots: list[Path],
     *,
     execute: bool = False,
+    freshness_dir: Path | None = None,
+    checkpoint: Path | None = None,
+    budget_seconds: float | None = None,
+    summary_only: bool = False,
 ) -> dict[str, Any]:
-    """扫描场次根目录，默认 dry-run 预演，仅在 execute=True 时对有变化的纯本地已完成场次原子回填。"""
+    """默认只读；执行时只为已验证产物保存收据，轮转断点不等于完成标记。"""
     started = time.monotonic()
-    session_dbs = collect_session_databases(session_roots)
-    assert_distinct_warehouse_path(warehouse_path, session_dbs)
-    users_by_uid, uid_by_md5, uid_by_unique_face = _load_identity_dictionary(warehouse_path)
+    if budget_seconds is not None and (not math.isfinite(budget_seconds) or budget_seconds <= 0):
+        raise ValueError('--budget-seconds 须为有限正数')
+    if checkpoint is not None and (not execute or budget_seconds is None):
+        raise ValueError('--checkpoint 需要 --execute 与 --budget-seconds')
+    roots = sorted({root.resolve() for root in session_roots})
+    databases = [warehouse_path, *collect_session_databases(roots)]
+    assert_distinct_warehouse_path(warehouse_path, databases[1:])
+    protected = {db.resolve().with_name(db.resolve().name + suffix)
+                 for db in databases for suffix in ('', '-wal', '-shm', '-journal')}
+    if freshness_dir is not None:
+        freshness_dir = freshness_dir.resolve()
+        if (any(freshness_dir.is_relative_to(root) or root.is_relative_to(freshness_dir) for root in roots)
+                or any(path.is_relative_to(freshness_dir) for path in protected)):
+            raise ValueError('收据目录须独立于数仓、源库和场次目录')
+        if freshness_dir.exists() and (not freshness_dir.is_dir() or freshness_dir.stat().st_mode & 0o077):
+            raise ValueError('收据目录须为私有目录（0700）')
+        if execute and not freshness_dir.is_dir():
+            raise ValueError('执行前须创建私有收据目录（0700）')
+    if checkpoint is not None:
+        checkpoint = checkpoint.resolve()
+        lock_path = checkpoint.with_name(checkpoint.name + '.lock')
+        for path in (checkpoint, lock_path):
+            if (path.resolve() in protected or any(path.resolve().is_relative_to(root) for root in roots)
+                    or (freshness_dir is not None and path.resolve().is_relative_to(freshness_dir))):
+                raise ValueError('回填断点须独立于数仓、源库、收据和场次目录')
+            assert_distinct_warehouse_path(path, protected)
+
+    with ExitStack() as stack:
+        if checkpoint is not None:
+            _state_lock(stack, lock_path)
+        if execute and freshness_dir is not None:
+            _state_lock(stack, freshness_dir / '.lock')
+        freshness = Freshness(freshness_dir, warehouse_path) if freshness_dir is not None else None
+        run = _ReadRun(stack, warehouse_path)
+        return _backfill_pages(run, roots, started, execute, freshness, checkpoint, budget_seconds, summary_only)
+
+
+def _state_lock(stack, path):
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    stack.callback(os.close, fd)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _backfill_pages(run, roots, started, execute, freshness, checkpoint, budget_seconds, summary_only):
 
     counts = {
         'updated': 0,
         'would_update': 0,
         'unchanged': 0,
+        'fresh': 0,
         'skipped_not_completed': 0,
         'skipped_not_local_only': 0,
         'skipped_missing_files': 0,
         'skipped_locked': 0,
+        'skipped_unverified': 0,
+        'skipped_warehouse_window_mismatch': 0,
     }
     changed_sessions: list[dict[str, Any]] = []
+    entries = [entry for root in roots for entry in sorted(root.iterdir())
+               if not entry.is_symlink() and entry.is_dir()]
+    entries_by_key = {digest(str(entry)): entry for entry in entries}
+    scope = digest([str(run.warehouse_path), [str(root) for root in roots]])
+    if checkpoint is not None:
+        saved = Freshness._read(checkpoint)
+        if (isinstance(saved, dict) and saved.get('scope') == scope and saved.get('version') == 2
+                and isinstance(saved.get('last'), str)):
+            keys = sorted(entries_by_key)
+            start = bisect_right(keys, saved['last'])
+        else:
+            keys = sorted(entries_by_key)
+            start = 0
+        entries = [entries_by_key[key] for key in keys[start:] + keys[:start]]
 
-    for root in session_roots:
-        root_path = Path(root)
-        for entry in sorted(root_path.iterdir()):
-            if entry.is_symlink() or not entry.is_dir():
-                continue
-            outcome = _process_single_session(
-                entry, warehouse_path, users_by_uid, uid_by_md5, uid_by_unique_face, execute=execute
-            )
-            st = outcome['status']
-            counts[st] = counts.get(st, 0) + 1
-            if st in ('updated', 'would_update'):
-                changed_sessions.append(outcome)
+    processed = recomputed = 0
+    max_session_seconds = 0.0
+    for entry in entries:
+        session_started = time.monotonic()
+        if budget_seconds is not None and session_started - started >= budget_seconds:
+            break
+        outcome = _process_single_session(entry, run, execute=execute, freshness=freshness)
+        st = outcome['status']
+        counts[st] = counts.get(st, 0) + 1
+        recomputed += int(outcome.get('recomputed', False))
+        if not summary_only and st in ('updated', 'would_update'):
+            changed_sessions.append(outcome)
+        processed += 1
+        if checkpoint is not None:
+            write_private_json(checkpoint, {'version': 2, 'scope': scope, 'last': digest(str(entry))})
+        max_session_seconds = max(max_session_seconds, time.monotonic() - session_started)
 
     return {
         'mode': 'execute' if execute else 'dry_run',
-        'warehouse': str(Path(warehouse_path).resolve()),
+        **({} if summary_only else {'warehouse': str(run.warehouse_path), 'changed_sessions': changed_sessions}),
         'elapsed_seconds': round(time.monotonic() - started, 3),
-        'dictionary_known_uids': len(users_by_uid),
-        'dictionary_unique_faces': len(uid_by_unique_face),
+        'dictionary_known_uids': len(run.maps[0]),
+        'dictionary_unique_faces': len(run.maps[2]),
         'counts': counts,
-        'changed_sessions': changed_sessions,
+        'progress': {'processed': processed, 'candidates': len(entries), 'freshness_enabled': freshness is not None,
+                     'budget_exhausted': processed < len(entries), 'recomputed': recomputed,
+                     'max_session_seconds': round(max_session_seconds, 3)},
     }

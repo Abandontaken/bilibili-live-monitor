@@ -311,9 +311,7 @@ def backfill_remote_pages(warehouse, roots, *, execute=False):
     def load_dictionary():
         nonlocal dictionary
         if dictionary is None:
-            reader = (getattr(local_backfill, '_load_full_identity_dictionary', None)
-                      or local_backfill._load_identity_dictionary)
-            dictionary = reader(warehouse)[:3]
+            dictionary = local_backfill._load_identity_dictionary(warehouse)
         return dictionary
 
     for root in sorted({root.resolve() for root in roots}):

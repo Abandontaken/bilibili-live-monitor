@@ -2,12 +2,14 @@
 import json
 import shutil
 import subprocess
+import zlib
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from bilibili_live_monitor import media_codec as codec
+from bilibili_live_monitor import media_tracks
 from bilibili_live_monitor.archive_media import archive_path, file_stat, resolve_media, source_paths
 
 pytestmark = pytest.mark.skipif(not shutil.which('ffmpeg'), reason='需要ffmpeg')
@@ -208,7 +210,7 @@ def test_long_constant_capture_can_find_first_anchor_beyond_32_segments(tmp_path
     header, _, _ = codec._scan_file(capture / 'normal.mkv')
     for number in range(41):
         (tmp_path / f'{PREFIX}-{number:05}.mkv').write_bytes(b'constant-epoch')
-    monkeypatch.setattr(codec, '_scan_file', lambda p: (header, (), codec._stat(p)))
+    monkeypatch.setattr(codec, '_scan_details', lambda p, **_: (header, (), codec._stat(p), None))
     monkeypatch.setattr(codec, '_leading_parameters', lambda *_: None)
     monkeypatch.setattr(codec, '_decode', lambda *_a, **_k: True)
     report = codec.inspect_video(tmp_path / f'{PREFIX}-00040.mkv')
@@ -242,3 +244,147 @@ def test_adaptive_preparation_restores_initial_epoch_without_removing_later_chan
     sizes = [(f['width'], f['height']) for f in frames]
     assert sizes[0] == sizes[-1] == (160, 128)
     assert (192, 128) in sizes and len(sizes) == 270
+
+
+def dual_recording(path, *, late_audio=False, video='testsrc2=size=128x96:rate=30:duration=1', crf='23',
+                   adts=None):
+    audio_input = ['-i', str(adts)] if adts else ['-f', 'lavfi', '-i', 'sine=sample_rate=48000:duration=1']
+    run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=128x96:rate=30:duration=1',
+         *audio_input, '-f', 'lavfi', '-i', video,
+         '-map', '2:v', '-map', '1:a', '-map', '0:v', '-map', '1:a',
+         '-c:v', 'libx264', '-threads:v', '1', '-bf', '0', '-crf', crf, '-c:a', 'copy' if adts else 'aac',
+         '-write_crc32', '0', str(path)])
+    # Build a fixture with valid declarations but no blocks on track 3/4.
+    # Replacing these fixture blocks by Void keeps the generated offsets intact.
+    data = bytearray(path.read_bytes())
+    audio_blocks = []
+    _, _, segment, end = next(e for e in codec._elements(data, 0, len(data)) if e[1] == 0x18538067)
+    for _, ident, payload, finish in codec._elements(data, segment, end):
+        if ident == 0x1f43b675:
+            for offset, ident, start, stop in codec._elements(data, payload, finish):
+                if ident == 0xa0:
+                    start = next(p for _, field, p, _ in codec._elements(data, start, stop) if field == 0xa1)
+                elif ident != 0xa3:
+                    continue
+                if data[start] == 0x83:
+                    data[offset] = 0xec
+                elif data[start] == 0x84:
+                    audio_blocks.append(offset)
+    assert audio_blocks
+    for offset in audio_blocks[:-1] if late_audio else audio_blocks:
+        data[offset] = 0xec
+    path.write_bytes(data)
+
+
+def test_empty_tracks_recover_and_can_prove_history(tmp_path, source):
+    originals = tmp_path / 'dual'
+    originals.mkdir()
+    original = originals / f'{PREFIX}-00000.mkv'
+    dual_recording(original)
+    before = codec._sha(original)
+    with pytest.raises(codec.CodecParametersError, match='不是单路'):
+        codec.inspect_video(original)
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    # Production uses the existing codec cache for ordinary SPS repairs;
+    # scratch mode must never create one.
+    output = scratch / 'clean.mkv'
+    report = codec.prepare_copy(original, output, allow_empty_tracks=True)
+    assert report['empty_tracks']['packet_counts'] == [30, 48, 0, 0]
+    assert codec._packets(original) == codec._packets(output)
+    assert codec._decode(output)
+    assert codec._sha(original) == before
+    assert not (originals / '.codec-media').exists()
+
+    # A single-track successor with no in-band headers must use the dual
+    # predecessor's verified active stream, not its unused declaration.
+    successor = source
+    shutil.copyfile(original, successor.with_name(original.name))
+    relation = codec.inspect_video(successor, allow_empty_tracks=True)['dependencies']
+    assert relation[0]['source'] == str(successor.with_name(original.name))
+    assert relation[0]['empty_tracks'] == report['empty_tracks']
+
+
+def test_late_extra_packet_or_incomplete_demux_never_counts_as_empty(tmp_path, monkeypatch):
+    original = tmp_path / f'{PREFIX}-00000.mkv'
+    dual_recording(original, late_audio=True)
+    cap = codec._stat(original)
+    with pytest.raises(codec.CodecParametersError) as error:
+        codec.inspect_video(original, allow_empty_tracks=True)
+    assert error.value.reason == 'unsupported_video_layout'
+
+    streams, counts, digest = media_tracks._packet_scan(original, codec._run)
+    assert counts.pop(3) > 0
+    monkeypatch.setattr(media_tracks, '_packet_scan', lambda *_: (streams, counts, digest))
+    with pytest.raises(media_tracks.UnprovenLayout, match='完整容器'):
+        media_tracks.prove(original, cap['size'], codec._run)
+
+
+def test_clean_probe_cannot_mask_truncated_matroska(tmp_path, monkeypatch):
+    original = tmp_path / f'{PREFIX}-00000.mkv'
+    dual_recording(original)
+    intact = media_tracks._packet_scan(original, codec._run)
+    with original.open('r+b') as stream:
+        stream.truncate(original.stat().st_size - 1)
+    monkeypatch.setattr(media_tracks, '_packet_scan', lambda *_: intact)
+    with pytest.raises(media_tracks.UnprovenLayout, match='越过'):
+        media_tracks.prove(original, original.stat().st_size, codec._run)
+
+
+def test_recovered_copy_with_different_packet_evidence_is_discarded(tmp_path, monkeypatch):
+    originals = tmp_path / 'dual'
+    originals.mkdir()
+    original = originals / f'{PREFIX}-00000.mkv'
+    dual_recording(original)
+    scan = media_tracks._packet_scan
+
+    def changed_candidate(path, run):
+        streams, counts, digest = scan(path, run)
+        return streams, counts, digest if path == original else 'different-timeline'
+
+    monkeypatch.setattr(media_tracks, '_packet_scan', changed_candidate)
+    output = tmp_path / 'output.mkv'
+    with pytest.raises(codec.CodecParametersError, match='时间戳发生变化'):
+        codec.prepare_copy(original, output, allow_empty_tracks=True)
+    assert not output.exists() and list(originals.iterdir()) == [original]
+
+
+def test_aac_header_overlap_recovers_real_packets_and_checks_crc(tmp_path, capture):
+    original_dir = tmp_path / 'originals'
+    original_dir.mkdir()
+    original = original_dir / f'{PREFIX}-00000.mkv'
+    native = (capture / 'normal.mkv').read_bytes()
+
+    def children(data):
+        return [(ident, data[body:end], data[start:end])
+                for start, ident, body, end in codec._elements(data, 0, len(data))]
+
+    def element(ident, data):
+        width = (ident.bit_length() + 7) // 8
+        size_width = max(1, (len(data).bit_length() + 7) // 7)
+        return ident.to_bytes(width, 'big') + ((1 << (size_width * 7)) | len(data)).to_bytes(size_width, 'big') + data
+
+    ebml, segment = children(native)
+    nodes = children(segment[1])
+    entries = [entry for ident, entry, _ in children(next(body for ident, body, _ in nodes if ident == 0x1654ae6b))
+               if ident == 0xae]
+    video, audio = entries
+    before_audio = b''.join(raw for ident, _, raw in children(audio) if ident not in (0xe1, 0x63a2))
+    # Replace the audio tail with a CRC-valid specimen of the recorder corruption.
+    bad_tail = bytes.fromhex('e1919f8102b58840e770000000000078b58840e7700000000000119056e500')
+    tracks = element(0xae, video) + element(0xae, before_audio + bad_tail)
+    crc = zlib.crc32(tracks).to_bytes(4, 'little')
+    others = b''.join(raw for ident, _, raw in nodes if ident in (0x1549a966, 0x1f43b675))
+    original.write_bytes(ebml[2] + element(0x18538067, element(0x1654ae6b, b'\xbf\x84' + crc + tracks) + others))
+    before = codec._sha(original)
+    output = tmp_path / 'recovered.mkv'
+    report = codec.prepare_copy(original, output, allow_empty_tracks=True)
+    evidence = report['aac_header_recovery']
+    assert evidence['kind'] == 'aac_track_header_overlap_v1'
+    assert evidence['packet_counts'] == [60, 95]
+    assert codec._sha(original) == before
+    assert codec._decode(output)
+    assert media_tracks.aac_header_patch(output, output.stat().st_size) is None
+    data = original.read_bytes().replace(b'\xbf\x84' + crc, b'\xbf\x84' + bytes(4), 1)
+    original.write_bytes(data)
+    assert media_tracks.aac_header_patch(original, len(data)) is None

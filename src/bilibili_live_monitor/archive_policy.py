@@ -10,7 +10,8 @@ from .archive_media import archive_path, file_stat, receipt_path
 ARCHIVE_POLICY = 'hevc-2800k-v2'
 VIDEO_BITRATE = 2_800_000
 PARAMETER_BLOCKS = {'missing_parameter_history', 'ambiguous_parameters',
-                    'unresolved_decode_error', 'unsupported_container'}
+                    'unresolved_decode_error', 'unsupported_container',
+                    'unsupported_video_layout', 'unsupported_history_video_layout'}
 
 
 class ArchiveSkip(ValueError):

@@ -319,6 +319,39 @@ def test_corrupt_skip_warns_once_and_is_not_requeued(tmp_path, monkeypatch, caps
     assert len(calls) == 1 and source.exists()
 
 
+@pytest.mark.parametrize('reason', ['unsupported_video_layout', 'unsupported_history_video_layout'])
+def test_incompatible_layout_retains_source_and_is_not_requeued(tmp_path, monkeypatch, reason):
+    root, source, row = fixture(tmp_path)
+    current = source.with_name('01234567-20260101T000000Z-89abcdef-00001.mkv')
+    source.rename(current)
+    row.update(path=str(current), name=current.name)
+    manifest = root / 'one/offline/manifest.json'
+    manifest.write_text(json.dumps({'rows': [row]}))
+    previous = current.with_name(current.name.replace('00001', '00000'))
+    previous.write_bytes(b'old parameter source')
+    monkeypatch.setattr(archive, 'no_writer', lambda _: None)
+
+    def reject(*_args, **_kwargs):
+        raise archive.CodecParametersError('unsupported track layout', reason=reason)
+
+    monkeypatch.setattr(archive, 'prepare_video', reject)
+    item = archive.inventory(root)[0]
+    assert archive.dry_run(item, tmp_path)['reason'] == f'codec_{reason}'
+    assert not archive.skip_path(current).exists()
+    result = archive_daily.process(item, (), trash_originals=True)
+    assert result['status'] == 'skipped' and result['warning']
+    assert result['reason'] == f'codec_{reason}'
+    assert current.exists() and not media.receipt_path(current).exists()
+    assert archive.inventory(root)[0]['action'] == 'skip'
+    if reason == 'unsupported_history_video_layout':
+        previous.write_bytes(b'changed parameter source')
+    else:
+        current.write_bytes(b'changed original')
+        row.update(media.file_stat(current))
+        manifest.write_text(json.dumps({'rows': [row]}))
+    assert archive.inventory(root)[0]['action'] == 'encode'
+
+
 @pytest.mark.parametrize('stderr,expected', [(b'corrupt decoded frame', 'skipped'),
                                           (b'corrupt decoded frame\nNo space left on device', 'failed'),
                                           (b'VideoToolbox encoder unavailable', 'failed')])

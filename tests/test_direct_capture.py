@@ -858,12 +858,15 @@ def test_finalize_context_resolves_same_session_and_warehouse_names_and_passes_t
     assert marker['status'] == 'completed' and marker['rows'] == 1
     assert talk_finalize.complete(config) is True
 
-    # 同时验证源数据库原始表未被修改，且篡改源弹幕仍会被 complete() 检出
+    # 昵称可漂移；源弹幕正文改动仍须检出。
     with sqlite3.connect(monitor_db) as db:
         assert db.execute('SELECT v FROM sentinel').fetchone()[0] == 'untouched'
     source['items'][1][2]['author'] = '被篡改***'
+    assert talk_finalize.complete(config) is True
+    original_text = source['items'][1][2]['text']
+    source['items'][1][2]['text'] = '被篡改的正文'
     assert talk_finalize.complete(config) is False
-    source['items'][1][2]['author'] = '乙***'
+    source['items'][1][2].update(author='乙***', text=original_text)
     assert talk_finalize.complete(config) is True
 
     # 验证音乐终审 transcript_corrections 及下游消费者（session_timeline / audience_crm / config 自动回退）一致保留数仓昵称证据

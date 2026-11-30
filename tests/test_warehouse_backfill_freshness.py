@@ -1,0 +1,209 @@
+import json
+import sqlite3
+
+import pytest
+from test_warehouse import (
+    _create_completed_session,
+    _create_source_db,
+    _insert_raw,
+    _insert_timeline_gift,
+    _pb_gift_packet,
+)
+
+from bilibili_live_monitor import warehouse_backfill as bf
+from bilibili_live_monitor import warehouse_freshness as freshness
+from bilibili_live_monitor.time_utils import iso
+from bilibili_live_monitor.warehouse import sync_warehouse
+
+START = 1795000000.0
+CLUE = 'f1f2' + '0' * 28
+
+
+@pytest.fixture
+def archive(tmp_path):
+    db_path = tmp_path / 'source.sqlite3'
+    warehouse = tmp_path / 'warehouse.sqlite3'
+    root = tmp_path / 'sessions'
+    cache = tmp_path / 'freshness'
+    cache.mkdir(mode=0o700)
+    _create_source_db(db_path)
+    with sqlite3.connect(db_path) as db:
+        _insert_raw(db, '123', START + 20, _pb_gift_packet(
+            uid=0, uname='甲***', combo_seg=CLUE, price=1000, total_coin=1000, tid='one', timestamp=int(START + 20),
+        ))
+        _insert_timeline_gift(db, '123', START + 20, author='甲***', event_id='one', price=1000, total_coin=1000)
+    page = _create_completed_session(root, 'synthetic', db_path, '123', START, START + 120)
+    sync_warehouse(warehouse, sources=[('test', db_path)], session_roots=[root])
+
+    def run(**kwargs):
+        return bf.backfill_local_pages(warehouse, [root], freshness_dir=cache, summary_only=True, **kwargs)
+
+    return db_path, warehouse, page, cache, run
+
+
+def _insert_identity(warehouse, uid, md5, crc, name):
+    with sqlite3.connect(warehouse) as db:
+        db.execute('''INSERT INTO dim_users(uid,uid_md5,uid_crc32,latest_uname,first_seen_ts,last_seen_ts)
+                      VALUES (?,?,?,?,?,?)''', (uid, md5, crc, name, START, START))
+
+
+def test_repeatable_dry_run_and_exact_invalidation(archive, monkeypatch):
+    source, warehouse, page, cache, run = archive
+    original_source = source.read_bytes()
+    original_page = (page / 'public/snapshot.json').read_bytes()
+    cold = run()
+    assert cold['counts']['would_update'] == cold['progress']['recomputed'] == 1
+    assert list(cache.iterdir()) == []
+    assert (page / 'public/snapshot.json').read_bytes() == original_page
+    assert run(execute=True)['counts']['updated'] == 1
+    assert source.read_bytes() == original_source
+    private_before = {p.name: p.read_bytes() for p in page.glob('annotation*')}
+    saved = {p.name: p.read_bytes() for p in cache.iterdir()}
+    assert all(CLUE.encode() not in value for value in saved.values())
+    assert all(p.stat().st_mode & 0o077 == 0 for p in cache.iterdir())
+
+    def no_recompute(*args, **kwargs):
+        pytest.fail('fresh page decoded its source or recomputed its summaries')
+
+    with monkeypatch.context() as m:
+        m.setattr(bf._SummaryInput, 'source', no_recompute)
+        m.setattr(bf, '_recompute_summaries', no_recompute)
+        for _ in range(2):
+            warm = run()
+            assert warm['counts']['fresh'] == 1 and warm['progress']['recomputed'] == 0
+            assert 'changed_sessions' not in warm and 'warehouse' not in warm
+        _insert_identity(warehouse, 456, '0' * 32, 'abcdef12', '无关身份')
+        with sqlite3.connect(source) as db:
+            # 无旧数仓叠加时，同房冻结截点后的数据和其他房间都不失效。
+            _insert_timeline_gift(db, '123', START + 121, author='迟到', event_id='late')
+            _insert_timeline_gift(db, '999', START + 22, author='旁房', event_id='other')
+        assert run()['counts']['fresh'] == 1
+    assert {p.name: p.read_bytes() for p in cache.iterdir()} == saved
+
+    _insert_identity(warehouse, 789, CLUE, '1234abcd', '新消解者')
+    assert run()['counts']['would_update'] == 1
+    assert run(execute=True)['counts']['updated'] == 1
+    assert run()['counts']['fresh'] == 1
+    assert {p.name: p.read_bytes() for p in page.glob('annotation*')} == private_before
+
+    with sqlite3.connect(source) as db:
+        db.execute("UPDATE timeline SET data=json_set(data, '$.text', 'edited') WHERE room_id='123' AND at_utc=?",
+                   (iso(START + 20),))
+    assert run(execute=True)['counts']['unchanged'] == 1
+    assert run()['counts']['fresh'] == 1
+    html = page / 'public/index.html'
+    html.write_bytes(html.read_bytes() + b'\n<!-- edit -->')
+    assert run(execute=True)['counts']['unchanged'] == 1
+    assert run()['counts']['fresh'] == 1
+    monkeypatch.setattr(freshness, 'POLICY_VERSION', freshness.POLICY_VERSION + 1)
+    assert run()['progress']['recomputed'] == 1
+
+
+def test_failed_verify_and_corrupt_receipt_never_skip(archive, monkeypatch):
+    _, _, page, cache, run = archive
+    before = (page / 'public/snapshot.json').read_bytes()
+    with monkeypatch.context() as m:
+        m.setattr(bf, 'verify_snapshot', lambda _: {'valid': False, 'errors': ['simulated']})
+        with pytest.raises(ValueError, match='已自动回滚'):
+            run(execute=True)
+    assert not list(cache.glob('*.json'))
+    assert (page / 'public/snapshot.json').read_bytes() == before
+    assert run(execute=True)['counts']['updated'] == 1
+    record, = (p for p in cache.glob('*.json') if p.name != 'key.json')
+    record.write_text('{}')
+    assert run()['counts']['fresh'] == 0
+    assert run()['progress']['recomputed'] == 1
+    record.write_text('{')
+    (page / 'public/index.html').write_text('broken')
+    assert run(execute=True)['counts']['skipped_unverified'] == 1
+    assert record.read_text() == '{'
+
+
+def test_linked_legacy_crc_matches_full_source_and_invalidates(archive):
+    source, warehouse, page, _, run = archive
+    config_path = page / 'config.json'
+    config = json.loads(config_path.read_text())
+    config['warehouse_database'] = str(warehouse)
+    config_path.write_text(json.dumps(config))
+    crc = '1234abcd'
+    with sqlite3.connect(source) as db:
+        info = [[0, 0, 0, 0, START + 21, 0, 0, crc], 'fixture', [0]]
+        _insert_raw(db, '123', START + 21, {'cmd': 'DANMU_MSG:4:0:2:2:2:0', 'info': info})
+        db.execute('INSERT INTO timeline(room_id,kind,source_key,at_utc,data) VALUES (?,?,?,?,?)',
+                   ('123', 'danmaku', 'm1', iso(START + 21), json.dumps({
+                       'identity_status': 'unresolved', 'text': 'fixture', 'author': '****',
+                   })))
+    assert run(execute=True)['counts']['updated'] == 1
+    assert run()['counts']['fresh'] == 1
+    _insert_identity(warehouse, 1234, '1' * 32, crc, '甲')  # 缺失 -> 已知
+    assert run(execute=True)['counts']['unchanged'] == 1
+    _insert_identity(warehouse, 1235, '2' * 32, crc, '乙')  # 唯一 -> 歧义
+    assert run(execute=True)['counts']['unchanged'] == 1
+    with sqlite3.connect(warehouse) as db:
+        db.execute('DELETE FROM dim_users WHERE uid=1235')  # 歧义 -> 唯一
+    assert run(execute=True)['counts']['unchanged'] == 1
+    assert run()['counts']['fresh'] == 1
+    with sqlite3.connect(source) as db:
+        # linked 模式先叠加再裁剪；故后续同房证据也必须参与失效。
+        _insert_timeline_gift(db, '123', START + 200, author='未来', event_id='later', sender_uid='1234')
+    assert run(execute=True)['counts']['unchanged'] == 1
+    from bilibili_live_monitor.live_share_control import source_at_cutoff
+    from bilibili_live_monitor.warehouse import open_readonly_sqlite
+
+    _, cutoff, full = source_at_cutoff(config)
+    with sqlite3.connect(warehouse) as db:
+        names, md5, faces, _ = bf._read_identity_dictionary(db)
+    with open_readonly_sqlite(source) as db:
+        projected = bf._SummaryInput(db, config, cutoff, True).source()
+    projected, _ = bf.overlay_session_identities_from_warehouse(projected, warehouse)
+    projected = bf.scope_source(projected, config['start_utc'], cutoff)
+    snapshot = json.loads((page / 'public/snapshot.json').read_text())
+    expected, _ = bf.overlay_session_gift_identities(full, names, md5, faces)
+    actual, _ = bf.overlay_session_gift_identities(projected, names, md5, faces)
+    assert bf._recompute_summaries(snapshot, expected, cutoff) == bf._recompute_summaries(snapshot, actual, cutoff)
+
+
+def test_blind_box_assignment_add_change_and_remove(tmp_path):
+    source, warehouse, root, cache = (tmp_path / name for name in ('source.db', 'wh.db', 'sessions', 'cache'))
+    cache.mkdir(mode=0o700)
+    _create_source_db(source)
+    with sqlite3.connect(source) as db:
+        _insert_raw(db, '123', START + 20, _pb_gift_packet(
+            uid=0, uname='甲***', price=1000, total_coin=1000, tid='box', timestamp=int(START + 20),
+            blind_orig_name='测试盲盒', blind_orig_price=100,
+        ))
+        _insert_timeline_gift(db, '123', START + 20, author='甲***', event_id='box', price=1000, total_coin=1000,
+                              blind_gift={'original_gift_name': '测试盲盒', 'original_gift_price': 100})
+    page = _create_completed_session(root, 'blind', source, '123', START, START + 120)
+    sync_warehouse(warehouse, sources=[('test', source)], session_roots=[root])
+
+    def run():
+        return bf.backfill_local_pages(warehouse, [root], execute=True, freshness_dir=cache)['counts']
+
+    run()
+    assert run()['fresh'] == 1
+    for uid, name in [(1234, '测试甲'), (1235, '测试乙')]:
+        _insert_identity(warehouse, uid, str(uid) * 8, '1234abcd', name)
+        with sqlite3.connect(warehouse) as db:
+            db.execute("UPDATE fact_events SET inferred_uid=?, inference_method='blind_box_rank_window'", (uid,))
+        assert run()['updated'] == 1
+        assert json.loads((page / 'public/snapshot.json').read_text())['gift_summary'][0]['name'] == name
+        assert run()['fresh'] == 1
+    with sqlite3.connect(warehouse) as db:
+        db.execute('UPDATE fact_events SET inferred_uid=NULL, inference_method=NULL')
+    assert run()['updated'] == 1
+    assert run()['fresh'] == 1
+
+
+def test_face_missing_and_ambiguous_transitions(tmp_path):
+    store = tmp_path / 'cache'
+    store.mkdir(mode=0o700)
+    receipt = freshness.Freshness(store, tmp_path / 'warehouse')
+    path, basis = tmp_path / 'session', {'input': 'same'}
+    # 头像索引中的缺失和多候选都表现为无唯一值，变为唯一时必须命中失效。
+    maps = ({}, {}, {})
+    (_, _, faces), keys = freshness.trace(maps)
+    assert faces.get('face') is None
+    receipt.remember(path, basis, maps, keys)
+    assert receipt.matches(path, basis, ({123: '旁人'}, {}, {'other': 123}))
+    assert not receipt.matches(path, basis, ({123: '旁人'}, {}, {'face': 123}))

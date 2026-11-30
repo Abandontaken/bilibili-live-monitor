@@ -97,8 +97,12 @@ def supervise(config, state, session, root, now, *, key='coordinator_watch', act
     if ((crm or by_action) and status != 'idle') or status in ('busy', 'retry'):
         atomic_json(journal, watch)
         return
+    native = (config.get('author_agent') if crm else config.get('final_subagent')) == 'grok'
+    if native and (status != 'idle' or not ai_control(config, 'tree_idle', session=session)):
+        atomic_json(journal, watch)
+        return
     check_budget(config, state)
-    if (crm or not by_action) and watch['attempts'] >= (CRM_MAX_WAKES if crm else MAX_WAKES):
+    if ((crm and not native) or not by_action) and watch['attempts'] >= (CRM_MAX_WAKES if crm else MAX_WAKES):
         watch['delivery'] = 'wake_limit_reached'
         atomic_json(journal, watch)
         return
@@ -141,7 +145,13 @@ def supervise(config, state, session, root, now, *, key='coordinator_watch', act
         if key == 'audience_watch' else
         f'沿用原输入、原模型和已有分片结果。\n检查分片进度，未完成分片通过task派发给plan.json指定的subagent写入对应result路径，核验覆盖与指纹后{finish_steps}。'
     )
-    if by_action and uses_cli:
+    if native:
+        review_line = (
+            '通过OpenCode原生task的grok子代理处理冻结计划中缺失的结果。逐片传入原合同、输入路径与各自输出路径。'
+            '完整检查已有结果，保留已通过的片；只在原子任务确认结束后补跑缺片或复核有缺陷的结果。'
+            '不调用Grok Build/Cursor CLI，不自行覆盖原始素材。' + finish_steps
+        )
+    if by_action and (uses_cli or native):
         review_line += ('\n本次仅处理以下到期待办（末段 token 用于区分尝试，分片序号补零）：'
                         + ', '.join(eligible) + '。不派发或重试清单以外的分片，不重试回执不明的派发。')
     prompt = root / 'resume_prompt.md'
