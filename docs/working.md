@@ -1,5 +1,9 @@
 # 工作记录
 
+## 限时热门榜一次性查询
+
+- `bili-live hot-rank` 读取匿名限时热门榜并向 stdout 输出榜单、上一轮前三名和结榜倒计时。与常驻采集和定时调度独立，详见 `skills/bilibili-live-monitor/hot-rank.md`。
+
 ## 实时内容会话按需创建
 
 - 自动逐场工作流确认实时 ASR 已开启后，才为首轮实时内容复核预检、创建 `update_periodic` 会话并派发 prompt。关闭实时 ASR 的音乐场次仍执行离线转写及下播终审。
