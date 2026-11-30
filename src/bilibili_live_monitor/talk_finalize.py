@@ -209,6 +209,35 @@ def finish(config):
     return marker
 
 
+def _legacy_evidence_matches(plan, rows, chat, root):
+    cited = {(r['seq'], ref['id']): ref['quote'] for r in rows for ref in r['evidence']}
+    if not cited:
+        return True
+    current = {m['id']: (m['at'], m['text']) for m in chat}
+    pending = set(cited)
+    for shard in plan['shards']:
+        path = Path(shard['input']).resolve()
+        if path.parent != root.resolve():
+            return False
+        payload = json.loads(path.read_text())
+        if payload['plan_id'] != plan['id'] or digest(payload) != shard['input_sha256']:
+            return False
+        evidence = {m['id']: m for m in payload['danmaku']}
+        targets = set(payload['target_seqs'])
+        for key in list(pending):
+            seq, mid = key
+            if seq not in targets:
+                continue
+            msg = evidence.get(mid)
+            if (msg is None or cited[key] not in (msg['name'], msg['text'])
+                    or current.get(mid) != (msg['at'], msg['text'])):
+                return False
+            pending.remove(key)
+        if not pending:
+            return True
+    return False
+
+
 def completed_rows(config):
     root = Path(config['workspace']) / 'talk_finalize'
     try:
@@ -222,13 +251,14 @@ def completed_rows(config):
         windows, cutoff, source = _input(config, validation_only=True)
         if not windows or cutoff != plan['cutoff']:
             return None
-        # v1 已入库的计划无法重建全场旧昵称；凭证绑定旧 ID，仍逐窗核验当前原稿。
-        if version == PLAN_VERSION and ident != _plan_id(config, windows, cutoff, _chat(config, source, cutoff)):
+        chat = _chat(config, source, cutoff)
+        if version == PLAN_VERSION and ident != _plan_id(config, windows, cutoff, chat):
             return None
         rows = database_rows(config, ident)
         if (len(rows) == saved.get('rows') == len(windows) and digest(rows) == saved.get('rows_sha256')
                 and all({k: r[k] for k in w} == w for r, w in zip(rows, windows))):
-            return rows
+            if version == PLAN_VERSION or _legacy_evidence_matches(plan, rows, chat, root):
+                return rows
     except (FileNotFoundError, sqlite3.OperationalError, ValueError, KeyError, TypeError, AttributeError):
         return None
     return None

@@ -144,11 +144,13 @@ def test_danmaku_is_time_scoped_and_nickname_drift_preserves_finalization(setup,
     assert module.apply_revisions(config, {'segments': segments})['segments'][0]['corrected_text'] != segments[0]['text']
     edited = {**first, 'danmaku': [{**first['danmaku'][0], 'name': names['m:1']}]}
     Path(plan['shards'][0]['input']).write_text(json.dumps(edited))
-    with pytest.raises(ValueError, match='分片输入已变化'):
+    with pytest.raises(ValueError, match='杂谈冻结输入已变化' if legacy else '分片输入已变化'):
         module.finish(config)
-    assert module.complete(config)  # 已提交的修订独立于工作分片。
+    assert module.complete(config) is not legacy  # v1 用冻结分片验证引用，v2 用稳定输入摘要。
+    Path(plan['shards'][0]['input']).write_text(json.dumps(first))
+    assert module.complete(config)
     source['items'][0][2]['text'] = '改过的弹幕正文'
-    assert module.complete(config) is legacy  # 历史凭证无稳定弹幕摘要，v2 有。
+    assert not module.complete(config)
 
 
 def test_invented_danmaku_evidence_is_rejected(setup):

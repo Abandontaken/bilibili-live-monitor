@@ -46,7 +46,7 @@ def load_settings(session):
     agent = config.get('author_agent', 'grok' if config.get('agentic_sources') else 'ollama_glm_5_3_flash')
     if not isinstance(agent, str) or not agent.strip():
         raise ValueError('author_agent须为非空agent名称')
-    config['author_agent'] = 'grok' if agent == GROK_BACKEND else agent
+    config['author_agent'] = agent
     model = config.get('coordinator_model')
     if model is not None and (not isinstance(model, str) or '/' not in model or not model.strip()):
         raise ValueError('coordinator_model须为provider/model')

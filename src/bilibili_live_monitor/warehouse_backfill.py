@@ -47,7 +47,8 @@ def _read_identity_dictionary(wh, *, include_crc=True):
     uid_by_md5: dict[str, int] = {}
     uid_by_unique_face: dict[str, int] = {}
     uids_by_crc32: dict[str, list[int]] = {}
-    crc_column = 'uid_crc32' if include_crc else 'NULL'
+    columns = {row[1] for row in wh.execute('PRAGMA table_info(dim_users)')} if include_crc else ()
+    crc_column = 'uid_crc32' if 'uid_crc32' in columns else 'NULL'
     for uid, md5_val, crc_val, uname in wh.execute(
         f'SELECT uid, uid_md5, {crc_column}, latest_uname FROM dim_users ORDER BY uid'
     ):
@@ -62,6 +63,12 @@ def _read_identity_dictionary(wh, *, include_crc=True):
         if isinstance(sha1, str) and sha1:
             uid_by_unique_face[sha1] = int(uid)
     return users_by_uid, uid_by_md5, uid_by_unique_face, uids_by_crc32
+
+
+def _load_identity_dictionary(path):
+    with closing(open_readonly_sqlite(path)) as wh:
+        wh.execute('BEGIN')
+        return _read_identity_dictionary(wh, include_crc=False)[:3]
 
 
 def _load_blind_box_assignments(
@@ -257,9 +264,7 @@ def overlay_archive_gift_identities(source, warehouse_path, windows):
         part = parts.get(window_index(row[0]))
         if part and part['needs_overlay']:
             part['raw'].append(row)
-    with closing(open_readonly_sqlite(warehouse_path)) as wh:
-        wh.execute('BEGIN')
-        names, md5, faces, _ = _read_identity_dictionary(wh, include_crc=False)
+    names, md5, faces = _load_identity_dictionary(warehouse_path)
     for part in parts.values():
         if part['needs_overlay']:
             indices = part['indices']

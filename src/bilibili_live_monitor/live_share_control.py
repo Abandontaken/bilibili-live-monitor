@@ -74,11 +74,6 @@ def validate_config(config):
 
 def load_config(path):
     config = validate_config(json.loads(Path(path).read_text()))
-    # 旧采集器只热加载一个字符串槽位；新 runner 按冻结的内容模式解开路由。
-    if config.get('final_subagent') == 'grok_build_cli_talk_else_gpt_6_terra':
-        config['final_subagent'] = 'grok' if config.get('content_mode') == 'talk' else 'gpt_6_terra'
-    if config.get('final_subagent') == 'grok_build_cli':
-        config['final_subagent'] = 'grok'
     return {**config, '_config_path': str(Path(path).resolve())}
 
 
@@ -150,7 +145,7 @@ def read_session_source(config, *, end='9999'):
         options['transcript_inputs_only'] = True
     source = read_source(Path(config['database']), config['room_id'], config['start_utc'], **options)
     wh_db = config.get('warehouse_database')
-    if not inputs_only and wh_db and Path(wh_db).is_file() and any(
+    if config.get('local_only') is True and not inputs_only and wh_db and Path(wh_db).is_file() and any(
         isinstance(item, dict) and item.get('identity_status') == 'unresolved'
         for _, _, item in source.get('items', [])
     ):
