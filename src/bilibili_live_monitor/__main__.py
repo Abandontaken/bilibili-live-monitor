@@ -14,6 +14,8 @@ from .gift_assets import configure_parser as configure_gift_assets
 from .gift_assets import main as gift_assets_main
 from .gift_render import configure_parser as configure_gift_render
 from .gift_render import main as gift_render_main
+from .hot_rank import configure_parser as configure_hot_rank
+from .hot_rank import main as hot_rank_main
 from .live_checkin import configure_parser as configure_checkin
 from .live_checkin import main as checkin_main
 from .live_share_control import configure_parser as configure_live_share
@@ -61,6 +63,7 @@ def main():
     configure_pk_bar(commands)
     configure_warehouse(commands)
     configure_room_discovery(commands)
+    configure_hot_rank(commands)
     configure_checkin(commands)
     args = parser.parse_args()
     if args.command == 'audience-log':
@@ -69,6 +72,8 @@ def main():
         return checkin_main(args)
     if args.command == 'room-discovery':
         return room_discovery_main(args)
+    if args.command == 'hot-rank':
+        return hot_rank_main(args)
     if args.command == 'warehouse':
         return warehouse_main(args)
     if args.command == 'pk-bar':
