@@ -1104,6 +1104,7 @@ def test_legacy_session_ingest_uname_ts_order_and_missing_prev_rank(tmp_path: Pa
     # 验证 talk_finalize 已完成场次采用精修后的 corrected_text 且标为 finalized_talk
     from bilibili_live_monitor.talk_finalize import digest as talk_digest
     from bilibili_live_monitor.talk_finalize import frozen as talk_frozen
+    from bilibili_live_monitor.talk_finalize import prepare as talk_prepare
 
     ws_talk = _create_completed_session(
         mod_sessions, 'sess_talk_fin', mod_db, '123456', s2 + 100, s2 + 250,
@@ -1112,7 +1113,15 @@ def test_legacy_session_ingest_uname_ts_order_and_missing_prev_rank(tmp_path: Pa
     talk_cfg = json.loads((ws_talk / 'config.json').read_text())
     talk_cfg.update(content_mode='talk', talk_finalize=True, ai_enabled=False)
     atomic_json(ws_talk / 'config.json', talk_cfg)
-    plan_id, windows = talk_frozen(load_config(ws_talk / 'config.json'))
+    config = load_config(ws_talk / 'config.json')
+    plan_id, windows = talk_frozen(config)
+    assert talk_prepare(config)['id'] == plan_id
+    sync_warehouse(wh_path, sources=[('mod', mod_db)], session_roots=[mod_sessions])
+    with sqlite3.connect(wh_path) as wh:
+        assert wh.execute("SELECT transcript_basis FROM dim_sessions WHERE session_key='sess_talk_fin'").fetchone() == (
+            'realtime_asr',
+        )
+        events_before = wh.execute('SELECT * FROM fact_events').fetchall()
     rev_row = {
         **windows[0],
         'corrected_text': '原语音转写已修正',
@@ -1135,12 +1144,18 @@ def test_legacy_session_ingest_uname_ts_order_and_missing_prev_rank(tmp_path: Pa
         ws_talk / 'talk_finalize/completed.json',
         {'plan_id': plan_id, 'status': 'completed', 'rows': 1, 'rows_sha256': talk_digest([rev_row])},
     )
-    sync_warehouse(wh_path, sources=[('mod', mod_db)], session_roots=[mod_sessions])
+    refreshed = sync_warehouse(wh_path, sources=[('mod', mod_db)], session_roots=[mod_sessions])
+    assert refreshed['sessions']['refreshed_talk_transcript'] == 1
+    assert refreshed['sessions']['refreshed_talk_rows'] == 1
+    assert refreshed['sessions']['ingested'] == 0
     with sqlite3.connect(wh_path) as wh:
         basis = wh.execute("SELECT transcript_basis FROM dim_sessions WHERE session_key = 'sess_talk_fin'").fetchone()[0]
         t_text = wh.execute("SELECT text FROM fact_transcripts WHERE session_key = 'sess_talk_fin' AND seq = 1").fetchone()[0]
         assert basis == 'finalized_talk'
         assert t_text == '原语音转写已修正'
+        assert wh.execute('SELECT * FROM fact_events').fetchall() == events_before
+    again = sync_warehouse(wh_path, sources=[('mod', mod_db)], session_roots=[mod_sessions])
+    assert again['sessions']['refreshed_talk_transcript'] == 0
 
 
 def test_danmaku_u15_face_resolution_priority_and_guardrails(tmp_path: Path):

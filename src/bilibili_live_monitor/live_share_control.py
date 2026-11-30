@@ -74,6 +74,11 @@ def validate_config(config):
 
 def load_config(path):
     config = validate_config(json.loads(Path(path).read_text()))
+    # 旧采集器只热加载一个字符串槽位；新 runner 按冻结的内容模式解开路由。
+    if config.get('final_subagent') == 'grok_build_cli_talk_else_gpt_6_terra':
+        config['final_subagent'] = 'grok' if config.get('content_mode') == 'talk' else 'gpt_6_terra'
+    if config.get('final_subagent') == 'grok_build_cli':
+        config['final_subagent'] = 'grok'
     return {**config, '_config_path': str(Path(path).resolve())}
 
 
@@ -121,19 +126,36 @@ def initialize(args, *, resume=False):
             'published': False, 'started': False}
 
 
-def source_at_cutoff(config):
+def state_at_cutoff(config):
     workspace = Path(config['workspace'])
     state = json.loads((workspace / 'state.json').read_text())
     cutoff = min(state.get('cutoff', state.get('last_live_at', epoch(config['start_utc']))), config['deadline'])
     if cutoff < epoch(config['start_utc']):
         raise ValueError('冻结上界早于本场开播')
-    source = scope_source(read_session_source(config),
-                          config['start_utc'], cutoff)
+    return state, cutoff
+
+
+def source_at_cutoff(config):
+    state, cutoff = state_at_cutoff(config)
+    options = {'end': iso(cutoff + 1)} if config.get('_skip_talk_revisions') else {}
+    source = scope_source(read_session_source(config, **options),
+                           config['start_utc'], cutoff)
     return state, cutoff, source
 
 
-def read_session_source(config):
-    source = read_source(Path(config['database']), config['room_id'], config['start_utc'])
+def read_session_source(config, *, end='9999'):
+    options = {'end': end} if end != '9999' else {}
+    inputs_only = config.get('_talk_validation_only', False)
+    if inputs_only:
+        options['transcript_inputs_only'] = True
+    source = read_source(Path(config['database']), config['room_id'], config['start_utc'], **options)
+    wh_db = config.get('warehouse_database')
+    if not inputs_only and wh_db and Path(wh_db).is_file() and any(
+        isinstance(item, dict) and item.get('identity_status') == 'unresolved'
+        for _, _, item in source.get('items', [])
+    ):
+        from .warehouse_backfill import overlay_session_identities_from_warehouse
+        source, _ = overlay_session_identities_from_warehouse(source, Path(wh_db), config=config)
     if config.get('offline_segments'):
         path = Path(config['offline_segments']).resolve()
         if not path.is_relative_to(Path(config['workspace']).resolve()) or 'public' in path.parts:
@@ -211,7 +233,10 @@ def verify_snapshot(config, *, public_dir=None, validation_only=False):
         errors.append('snapshot_identity_mismatch')
     if set(snapshot.get('series', {})) != {'entries', 'online', 'fans', 'gifts'} or page.count('data-chart=') != 4:
         errors.append('expected_four_charts')
-    state, cutoff, source = source_at_cutoff(config)
+    if validation_only:
+        state, cutoff = state_at_cutoff(config)
+    else:
+        state, cutoff, source = source_at_cutoff(config)
     if epoch(snapshot['updated_at']) != cutoff:
         errors.append('stale_or_incorrect_cutoff')
     stopped_phases = {'completed', 'finalizing'} if config.get('workflow_key') else {'completed'}
@@ -221,6 +246,7 @@ def verify_snapshot(config, *, public_dir=None, validation_only=False):
         if row.get('title') and html.escape(row['title'], quote=True) not in page:
             errors.append('title_missing_from_html')
     if validation_only:
+        # 下面只生成待审歌曲/转写提示，不参与 valid；read_annotations 还可能写历史。
         return {'valid': not errors, 'errors': errors}
     known = set(config.get('approved_songs', [])) | set(verified_titles(workspace))
     annotations = read_annotations(workspace)

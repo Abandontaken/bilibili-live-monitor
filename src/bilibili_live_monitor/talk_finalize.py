@@ -11,16 +11,40 @@ from .finalize_context import resolve_danmaku_authors
 from .live_share import atomic_json, epoch, fingerprint
 from .live_share_control import load_config, source_at_cutoff
 
+PLAN_VERSION = 2
+
 
 def digest(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
-def frozen_input(config):
-    _, cutoff, source = source_at_cutoff({**config, '_skip_talk_revisions': True})
+def _input(config, *, validation_only=False):
+    _, cutoff, source = source_at_cutoff({**config, '_skip_talk_revisions': True,
+                                          '_talk_validation_only': validation_only})
     windows = [{'seq': s['seq'], 'start': s['start_utc'], 'end': s['end_utc'],
                 'text': s['text'], 'fingerprint': fingerprint(s)}
                for s in source['segments'] if s.get('is_final') and s.get('text')]
+    return windows, cutoff, source
+
+
+def _chat(config, source, cutoff):
+    lower = epoch(config['start_utc'])
+    return [{'id': 'm:' + str(data['_record_id']), 'at': at, 'text': data.get('text', '')}
+            for kind, at, data in source.get('items', [])
+            if kind == 'danmaku' and data.get('_record_id') is not None and lower <= epoch(at) <= cutoff]
+
+
+def _plan_id(config, windows, cutoff, chat, *, version=PLAN_VERSION):
+    body = {'room': config['room_id'], 'start': config['start_utc'],
+            'cutoff': cutoff, 'windows': windows, 'danmaku': chat}
+    if version == PLAN_VERSION:
+        # 昵称仍是分片证据；当前身份字典不是终审输入版本的一部分。
+        body.update(version=version, danmaku=[{k: m[k] for k in ('id', 'at', 'text')} for m in chat])
+    return digest(body)
+
+
+def frozen_input(config):
+    windows, cutoff, source = _input(config)
     if not windows:
         raise ValueError('没有可精修的本场转写')
     lower = epoch(config['start_utc'])
@@ -47,31 +71,35 @@ def frozen_input(config):
         for kind, at, data in source.get('items', [])
         if kind == 'danmaku' and data.get('_record_id') is not None and lower <= epoch(at) <= cutoff
     ]
-    return (
-        digest({'room': config['room_id'], 'start': config['start_utc'],
-                'cutoff': cutoff, 'windows': windows, 'danmaku': chat}),
-        windows,
-        chat,
-        cutoff,
-        wh_used,
-    )
+    return _plan_id(config, windows, cutoff, chat), windows, chat, cutoff, wh_used
 
 
 def frozen(config):
-    ident, windows, _, _, _ = frozen_input(config)
-    return ident, windows
+    windows, cutoff, source = _input(config, validation_only=True)
+    return _plan_id(config, windows, cutoff, _chat(config, source, cutoff)), windows
 
 
 def prepare(config):
     root = Path(config['workspace']) / 'talk_finalize'
     root.mkdir(exist_ok=True)
-    ident, windows, chat, cutoff, wh_used = frozen_input(config)
     path = root / 'plan.json'
     if path.exists():
         plan = json.loads(path.read_text())
-        if plan['id'] != ident:
+        version = plan.get('version', 1)
+        if version == PLAN_VERSION:
+            matches = plan['id'] == frozen(config)[0]
+        elif version == 1:
+            # 未提交的旧计划仍按旧合同验证；已提交的旧计划不重算历史昵称。
+            matches = complete(config)
+            if not matches:
+                _, windows, chat, cutoff, _ = frozen_input(config)
+                matches = plan['id'] == _plan_id(config, windows, cutoff, chat, version=1)
+        else:
+            matches = False
+        if not matches:
             raise ValueError('杂谈冻结输入已变化')
         return plan
+    ident, windows, chat, cutoff, wh_used = frozen_input(config)
     max_windows = config.get('talk_shard_max_windows', 18)
     if type(max_windows) is not int or max_windows < 1:
         raise ValueError('talk_shard_max_windows须为正整数')
@@ -92,7 +120,8 @@ def prepare(config):
             atomic_json(source, payload)
             shards.append({'input': str(source), 'input_sha256': digest(payload), 'result': str(result)})
             shard_index += 1
-    plan = {'id': ident, 'cutoff': cutoff, 'shards': shards, 'concurrency': config.get('final_concurrency', 10),
+    plan = {'id': ident, 'version': PLAN_VERSION, 'cutoff': cutoff, 'shards': shards,
+            'concurrency': config.get('final_concurrency', 10),
             'subagent': config.get('final_subagent', 'general')}
     if config.get('warehouse_database'):
         plan['warehouse_danmaku_overrides'] = wh_used
@@ -107,7 +136,7 @@ def validated_rows(config):
     rows = {}
     for shard in plan['shards']:
         inputs = json.loads(Path(shard['input']).read_text())
-        if digest(inputs) != shard['input_sha256']:
+        if inputs.get('plan_id') != plan['id'] or digest(inputs) != shard['input_sha256']:
             raise ValueError('分片输入已变化')
         payload = json.loads(Path(shard['result']).read_text())
         result = payload.get('reviews', [])
@@ -180,27 +209,44 @@ def finish(config):
     return marker
 
 
-def complete(config):
-    marker = Path(config['workspace']) / 'talk_finalize/completed.json'
-    if not marker.exists():
-        return False
-    saved = json.loads(marker.read_text())
-    ident, windows = frozen(config)
-    if saved.get('status') != 'completed' or saved.get('plan_id') != ident:
-        return False
+def completed_rows(config):
+    root = Path(config['workspace']) / 'talk_finalize'
     try:
+        saved = json.loads((root / 'completed.json').read_text())
+        plan = json.loads((root / 'plan.json').read_text())
+        ident = plan['id']
+        version = plan.get('version', 1)
+        if (saved.get('status') != 'completed' or saved.get('plan_id') != ident
+                or version not in (1, PLAN_VERSION)):
+            return None
+        windows, cutoff, source = _input(config, validation_only=True)
+        if not windows or cutoff != plan['cutoff']:
+            return None
+        # v1 已入库的计划无法重建全场旧昵称；凭证绑定旧 ID，仍逐窗核验当前原稿。
+        if version == PLAN_VERSION and ident != _plan_id(config, windows, cutoff, _chat(config, source, cutoff)):
+            return None
         rows = database_rows(config, ident)
-    except sqlite3.OperationalError:
-        return False
-    return (len(rows) == saved.get('rows') == len(windows) and digest(rows) == saved.get('rows_sha256')
-            and all({k: r[k] for k in w} == w for r, w in zip(rows, windows)))
+        if (len(rows) == saved.get('rows') == len(windows) and digest(rows) == saved.get('rows_sha256')
+                and all({k: r[k] for k in w} == w for r, w in zip(rows, windows))):
+            return rows
+    except (FileNotFoundError, sqlite3.OperationalError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    return None
+
+
+def complete(config):
+    return completed_rows(config) is not None
 
 
 def apply_revisions(config, source):
-    if not complete(config):
+    rows = completed_rows(config)
+    if rows is None:
         return source
-    marker = json.loads((Path(config['workspace']) / 'talk_finalize/completed.json').read_text())
-    rows = {r['seq']: r for r in database_rows(config, marker['plan_id'])}
+    return overlay_revisions(source, rows)
+
+
+def overlay_revisions(source, rows):
+    rows = {r['seq']: r for r in rows}
     source['segments'] = [{**s, 'corrected_text': rows[s['seq']]['corrected_text'],
                              'correction_id': digest(rows[s['seq']]),
                              'correction_reason': rows[s['seq']]['reason'],
@@ -225,6 +271,7 @@ def submit(config, session, on_handoff=lambda: None):
         'finish', '--config', config['_config_path']])
     prompt = f'''FINALIZE_PLAN:{plan['id']}
 你是杂谈转写终审总协调，只处理{root}计划。先读取plan.json，再用task分发给{plan['subagent']}，最多同时{plan['concurrency']}片。
+ 优先用 task(background=true)，通过 multi_tool_use.parallel 同时派发就绪分片。收到实际完成或失败通知后才释放该片的并发名额，有空位就派下一片，无需等待同批其他分片。启动回执或结果文件出现不代表 task 已结束。无就绪工作时等待自动通知，不轮询、不 sleep、不设定时任务。只有运行时不支持后台 task 时才改用并行同步调用，仍遵守同一并发上限。
 禁止联网搜索、查歌、调用浏览器或访问其他房间。仅根据本场转写与相邻上下文保守修正语音识别错字和标点，不总结、不润色，不补造听不清内容，不改变立场或原意。
 每片只能读取自己的input以及写自己的result，禁止下级委派，禁止直接访问数据库、改源稿或发布。
 每个target_seq恰好一条，结果{{"plan_id":"{plan['id']}","reviews":[{{"seq":整数,"fingerprint":"原样指纹","corrected_text":"本窗校正后全文或原文","reason":"依据或保留原文理由","confidence":"high/medium/low","evidence":[{{"id":"m:弹幕ID","quote":"原样昵称或弹幕全文"}}]}}]}}。

@@ -466,6 +466,25 @@ def test_cli_stdin_contract_matches_automation_send_notification(tmp_path, monke
     assert rc == 1
 
 
+def test_live_cli_persists_stage_and_failure_without_changing_state(tmp_path, monkeypatch):
+    cfg_path = _write_config(tmp_path)
+
+    async def fail_preflight(config, payload, *, dry_run, progress_fn):
+        progress_fn('preflight')
+        raise RuntimeError('preflight failed')
+
+    monkeypatch.setattr(live_checkin, 'run_checkin', fail_preflight)
+    args = type('Args', (), {'config': cfg_path, 'dry_run': False,
+                             'event_json': '{"room_id":"123456","event":"live"}'})()
+    assert live_checkin.main(args) == 1
+    log_path = tmp_path / 'checkin_state.json.log.jsonl'
+    records = [json.loads(line) for line in log_path.read_text().splitlines()]
+    assert records[-1]['stage'] == 'preflight'
+    assert records[-1]['error_type'] == 'RuntimeError'
+    assert records[-1]['error'] == 'preflight failed'
+    assert not (tmp_path / 'checkin_state.json').exists()
+
+
 @pytest.mark.asyncio
 async def test_sole_page_creates_anchor_before_closing_and_messages_rotate(tmp_path):
     cfg_path = _write_config(
@@ -733,7 +752,6 @@ async def test_close_page_timeout_still_runs_independent_blank_evacuation(tmp_pa
     assert receipt['cleanup_failed'] is True
     assert receipt['cleanup_evacuated'] is True
     assert ctx.created_pages[0].url == 'about:blank#live-monitor-anchor'
-
 
 
 

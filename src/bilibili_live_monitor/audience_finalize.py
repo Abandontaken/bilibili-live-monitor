@@ -46,7 +46,7 @@ def load_settings(session):
     agent = config.get('author_agent', 'grok' if config.get('agentic_sources') else 'ollama_glm_5_3_flash')
     if not isinstance(agent, str) or not agent.strip():
         raise ValueError('author_agent须为非空agent名称')
-    config['author_agent'] = agent
+    config['author_agent'] = 'grok' if agent == GROK_BACKEND else agent
     model = config.get('coordinator_model')
     if model is not None and (not isinstance(model, str) or '/' not in model or not model.strip()):
         raise ValueError('coordinator_model须为provider/model')
@@ -108,9 +108,8 @@ def actionable_work(directory, plan_id, author):
             waiting.append(index)
     capacity = max(0, min(10, plan.get('concurrency', 10)) - active)
     stopped = cli and (directory / 'cursor_workers' / 'stop.json').exists()
-    # A native child may still be writing even if its parent is idle; a missing
-    # file is not proof that it is safe to redispatch without a worker receipt.
-    dispatchable = retry + [f'start:{index}' for index in waiting] if cli and not stopped else []
+    # Native starts are sent only after supervise verifies all child sessions are idle.
+    dispatchable = retry + [f'start:{index}' for index in waiting] if (cli and not stopped) or author == 'grok' else []
     return [*review, *(['finish'] if not incomplete else [])], dispatchable, capacity
 
 

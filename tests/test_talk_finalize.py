@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from pathlib import Path
 
 import pytest
 
@@ -98,8 +99,8 @@ def test_talk_prompt_prohibits_search_and_shared_writes(setup, monkeypatch):
     assert config['model'] == 'realtime-provider/realtime'
 
 
-def test_danmaku_is_time_scoped_frozen_and_evidence_persisted(setup, monkeypatch):
-    from pathlib import Path
+@pytest.mark.parametrize('legacy', [False, True])
+def test_danmaku_is_time_scoped_and_nickname_drift_preserves_finalization(setup, monkeypatch, legacy):
     config, segments = setup
     source = {'segments': segments, 'items': [
         ('danmaku', '2030-01-01T00:00:05Z', {'_record_id': 1, 'author': '合成小鹿', 'text': '是语音识别呀'}),
@@ -107,7 +108,23 @@ def test_danmaku_is_time_scoped_frozen_and_evidence_persisted(setup, monkeypatch
         ('danmaku', '2030-01-01T00:51:00Z', {'_record_id': 3, 'author': '下一场', 'text': '不得采用'}),
         ('gift', '2030-01-01T00:00:05Z', {'_record_id': 4, 'author': '送礼', 'text': '非弹幕'})]}
     monkeypatch.setattr(module, 'source_at_cutoff', lambda cfg: ({}, 1893459000, source))
+    names = {'m:1': '合成小鹿'}
+    monkeypatch.setattr(module, 'resolve_danmaku_authors', lambda *args, **kw: (names, {}))
     plan = write_results(config)
+    if legacy:
+        _, windows, chat, cutoff, _ = module.frozen_input(config)
+        plan['id'] = module.digest({'room': config['room_id'], 'start': config['start_utc'],
+                                    'cutoff': cutoff, 'windows': windows, 'danmaku': chat})
+        del plan['version']
+        for shard in plan['shards']:
+            for key in ('input', 'result'):
+                file = Path(shard[key])
+                payload = json.loads(file.read_text())
+                payload['plan_id'] = plan['id']
+                file.write_text(json.dumps(payload))
+                if key == 'input':
+                    shard['input_sha256'] = module.digest(payload)
+        Path(config['workspace'], 'talk_finalize/plan.json').write_text(json.dumps(plan))
     first, second = [json.loads(Path(s['input']).read_text()) for s in plan['shards']]
     assert [m['id'] for m in first['danmaku']] == ['m:1']
     assert [m['id'] for m in second['danmaku']] == ['m:2']
@@ -115,11 +132,23 @@ def test_danmaku_is_time_scoped_frozen_and_evidence_persisted(setup, monkeypatch
     result = json.loads(path.read_text())
     result['reviews'][0]['evidence'] = [{'id': 'm:1', 'quote': '合成小鹿'}]
     path.write_text(json.dumps(result))
-    module.finish(config)
+    marker = module.finish(config)
     assert module.complete(config)
     assert module.database_rows(config, plan['id'])[0]['evidence'] == [{'id': 'm:1', 'quote': '合成小鹿'}]
-    source['items'][0][2]['author'] = '已变化'
-    assert not module.complete(config)
+    names['m:1'] = '消解后的新昵称'
+    source['items'][0][2]['author'] = '数仓叠加的新昵称'
+    assert module.frozen_input(config)[2][0]['name'] == names['m:1']
+    assert module.complete(config)
+    assert module.prepare(config) == plan
+    assert module.finish(config) == marker
+    assert module.apply_revisions(config, {'segments': segments})['segments'][0]['corrected_text'] != segments[0]['text']
+    edited = {**first, 'danmaku': [{**first['danmaku'][0], 'name': names['m:1']}]}
+    Path(plan['shards'][0]['input']).write_text(json.dumps(edited))
+    with pytest.raises(ValueError, match='分片输入已变化'):
+        module.finish(config)
+    assert module.complete(config)  # 已提交的修订独立于工作分片。
+    source['items'][0][2]['text'] = '改过的弹幕正文'
+    assert module.complete(config) is legacy  # 历史凭证无稳定弹幕摘要，v2 有。
 
 
 def test_invented_danmaku_evidence_is_rejected(setup):

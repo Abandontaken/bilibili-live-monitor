@@ -5,6 +5,7 @@ import math
 import os
 import shutil
 import subprocess
+import tempfile
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -241,10 +242,22 @@ def check_source(item):
     no_writer(source)
 
 
-def encode(item, lock_fd):
+def dry_run(item, scratch_root):
+    """对单片执行完整归档验证，只写私有临时目录。"""
+    scratch_root = Path(scratch_root).resolve(strict=True)
+    if scratch_root.is_relative_to(Path(item['source']).resolve().parent):
+        raise ValueError('验证暂存目录必须位于原片目录之外')
+    with tempfile.TemporaryDirectory(prefix='archive-check-', dir=scratch_root) as name:
+        try:
+            return encode(item, (), scratch_dir=Path(name))
+        except ArchiveSkip as skip:
+            return {'source': item['source'], 'status': 'skipped', 'reason': skip.reason, 'message': str(skip)}
+
+
+def encode(item, lock_fd, *, scratch_dir=None):
     dependencies = archive_policy.dependency_fingerprint(item['source'])
     try:
-        return _encode(item, lock_fd)
+        return _encode(item, lock_fd, scratch_dir=scratch_dir)
     except CodecParametersError as error:
         if error.reason not in archive_policy.PARAMETER_BLOCKS:
             raise
@@ -256,11 +269,14 @@ def encode(item, lock_fd):
         raise
 
 
-def _encode(item, lock_fd):
+def _encode(item, lock_fd, *, scratch_dir=None):
     check_source(item)
     source, target = Path(item['source']), Path(item['output'])
-    media_source, codec_parameters = prepare_video(source, expected_sha=item['legacy_row'].get('sha256'),
-                                                   allow_mixed=True)
+    prepare_options = {'expected_sha': item['legacy_row'].get('sha256'), 'allow_mixed': True, 'allow_empty_tracks': True}
+    if scratch_dir is not None:
+        target = scratch_dir / 'archive.mp4'
+        prepare_options['scratch_dir'] = scratch_dir
+    media_source, codec_parameters = prepare_video(source, **prepare_options)
     mixed = codec_parameters['status'] == 'mixed_parameters'
     try:
         preflight(probe(media_source), item['source_stat']['size'])
@@ -280,11 +296,11 @@ def _encode(item, lock_fd):
         raise ArchiveSkip('source_timestamps', '原片时间戳需要超过1毫秒修正，保留原片', warning=True)
     # 留出录制余量；Trash并不释放空间，不能计入可用空间。
     needed = max(source.stat().st_size, int(float(source_info['format']['duration']) * 500_000))
-    if shutil.disk_usage(source.parent).free < 5 * 1024**3 + needed:
+    if shutil.disk_usage(scratch_dir or source.parent).free < 5 * 1024**3 + needed:
         raise ValueError('不足以保留5GiB余量并写入归档')
     target.parent.mkdir(exist_ok=True)
     temporary = target.with_name(f'.{target.stem}.{os.getpid()}.partial.mp4')
-    if target.exists() or receipt_path(source).exists():
+    if target.exists() or scratch_dir is None and receipt_path(source).exists():
         raise ValueError('归档目标已存在，先inspect，不覆盖')
     try:
         command(['nice', '-n', '10', 'ffmpeg', '-hide_banner', '-nostdin', '-v', 'error', '-xerror', '-n',
@@ -304,6 +320,9 @@ def _encode(item, lock_fd):
         check_source(item)
         if temporary.stat().st_size >= source.stat().st_size:
             raise ArchiveSkip('no_size_saving', '成品没有变小，保留原片')
+        if scratch_dir is not None:
+            return {'source': str(source), 'status': 'validated', 'codec_parameters': codec_parameters,
+                    'saved_bytes': source.stat().st_size - temporary.stat().st_size}
         # 硬链接创建不会覆盖其他文件；半途退出的无回执输出不会用于回退。
         os.link(temporary, target)
         saved = {'status': 'archived', 'source': str(source), 'source_stat': item['source_stat'],

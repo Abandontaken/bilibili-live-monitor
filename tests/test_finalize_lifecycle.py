@@ -124,6 +124,27 @@ def test_crm_full_concurrency_waits_until_a_candidate_is_ready(tmp_path):
         'plan_id': 'plan', 'backend': 'legacy_result', 'state': 'accepted'}))
     assert actionable_work(tmp_path, 'plan', CURSOR_AUTHOR) == (['review:1:None'], ['start:2'], 2)
     assert actionable_work(tmp_path, 'plan', 'native_worker') == ([], [], 2)
+    assert actionable_work(tmp_path, 'plan', 'grok') == ([], ['start:1', 'start:2'], 2)
+
+
+def test_native_wake_waits_for_child_sessions(tmp_path, monkeypatch):
+    calls = []
+    control = {'status': {'type': 'idle'}, 'tree_idle': False}
+    config = {'workspace': str(tmp_path), 'author_agent': 'grok', 'model': 'synthetic/model',
+              'opencode_python': 'python', 'opencode_cwd': str(tmp_path)}
+    monkeypatch.setattr(lifecycle, 'ai_control', lambda c, op, **kw: control[op])
+    monkeypatch.setattr(lifecycle.subprocess, 'run', lambda *a, **kw:
+                        calls.append(a) or SimpleNamespace(returncode=0, stdout='', stderr=''))
+    state = {}
+    for now in (0, 600):
+        lifecycle.supervise(config, state, 'same', tmp_path, now, key='audience_watch',
+                            actionable=lambda: ([], ['start:2'], 1))
+    assert not calls
+    control['tree_idle'] = True
+    lifecycle.supervise(config, state, 'same', tmp_path, 1200, key='audience_watch',
+                        actionable=lambda: ([], ['start:2'], 1))
+    assert len(calls) == 1
+    assert '原生task的grok' in (tmp_path / 'resume_prompt.md').read_text()
 
 
 def test_music_wakes_only_when_candidate_arrives_and_survives_old_limit(tmp_path, monkeypatch):
