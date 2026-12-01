@@ -10,9 +10,11 @@ import signal
 import sqlite3
 import time
 from collections import Counter, defaultdict
-from contextlib import closing, nullcontext
+from contextlib import closing, nullcontext, suppress
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from .deployment import atomic
 from .direct_client import DirectClient
 from .rotation import RoomStatusRefused
 from .time_utils import epoch, iso
@@ -23,7 +25,10 @@ LOG = logging.getLogger(__name__)
 APP_ID = 0x424D5347
 TABLES = {'message_rooms', 'message_raw', 'message_connections', 'message_worker'}
 RAW_TTL = 30 * 86400
-RAW_BUDGET = 4 * 1024 ** 3
+GIB = 1024 ** 3
+ALERT_COOLDOWN = 12 * 3600
+ALERT_SEND_TIMEOUT = 120
+WAL_BUDGET = 512 * 1024 ** 2
 KEEP = frozenset({
     'SEND_GIFT', 'SEND_GIFT_V2', 'COMBO_SEND', 'GUARD_BUY', 'SUPER_CHAT_MESSAGE',
     'USER_TOAST_MSG', 'USER_TOAST_MSG_V2', 'ONLINE_RANK_V3', 'ONLINE_RANK_COUNT',
@@ -52,6 +57,37 @@ CREATE TABLE IF NOT EXISTS message_worker (id INTEGER PRIMARY KEY CHECK(id=1), h
 '''
 
 
+@dataclass(frozen=True)
+class StoragePolicy:
+    max_gib: int = 400
+    alert_gib: int = 390
+    alert_command: tuple[str, ...] = ()
+
+    @classmethod
+    def read(cls, path):
+        if path.stat().st_mode & 0o077:
+            raise ValueError('配置须为私有文件（权限 0600）')
+        data = json.loads(path.read_text())
+        if not isinstance(data, dict) or set(data) - {'max_gib', 'alert_gib', 'alert_command'}:
+            raise ValueError('无效的存储配置字段')
+        limit, threshold = data.get('max_gib', 400), data.get('alert_gib', 390)
+        command = data.get('alert_command', [])
+        if (type(limit) is not int or type(threshold) is not int or not 0 < threshold < limit
+                or not isinstance(command, list) or any(not isinstance(s, str) or not s or '\0' in s for s in command)
+                or (command and not Path(command[0]).is_absolute())):
+            raise ValueError('存储阈值或告警命令无效')
+        return cls(limit, threshold, tuple(command))
+
+
+def durable_json(path, data):
+    atomic(path, data)
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def shortlist(rank_db: Path, limit: int, excluded: set[int]) -> list[tuple[str, int]]:
     with closing(open_readonly_sqlite(rank_db)) as db:
         rows = db.execute('''SELECT e.room_id, COUNT(DISTINCT e.slot_utc) AS appearances
@@ -62,8 +98,22 @@ def shortlist(rank_db: Path, limit: int, excluded: set[int]) -> list[tuple[str, 
 
 
 class MessageStore:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, config: Path | None = None):
         self.path = path
+        self.config = config
+        self.policy = StoragePolicy()
+        self.config_error = None
+        self.policy_state = path.with_suffix(path.suffix + '.storage-policy.json')
+        self.alert_state = path.with_suffix(path.suffix + '.alert.json')
+        self.used_bytes = 0
+        if config is not None:
+            try:
+                self.policy = StoragePolicy.read(self.policy_state)
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError):
+                LOG.warning('无法读取纯消息库上次有效的存储配置')
+            self.reload_policy(persist=True)
         self.db = sqlite3.connect(path, timeout=2)
         try:
             tables = {r[0] for r in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -119,6 +169,7 @@ class MessageStore:
     def flush(self):
         now = time.time()
         if now >= self.next_maintenance:
+            self.reload_policy()
             with self.db:
                 self.db.execute('DELETE FROM message_raw WHERE id IN (SELECT id FROM message_raw '
                                 'WHERE received<? ORDER BY received LIMIT 10000)', (now - RAW_TTL,))
@@ -126,11 +177,14 @@ class MessageStore:
             free = self.db.execute('PRAGMA freelist_count').fetchone()[0]
             size = self.db.execute('PRAGMA page_size').fetchone()[0]
             wal = self.path.with_suffix(self.path.suffix + '-wal')
-            if wal.exists() and wal.stat().st_size >= RAW_BUDGET // 8:
+            if wal.exists() and wal.stat().st_size >= WAL_BUDGET:
                 self.db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
-            self.storage_full = (pages - free) * size >= RAW_BUDGET or (
-                wal.exists() and wal.stat().st_size >= RAW_BUDGET // 8)
+            self.used_bytes = (pages - free) * size
+            self.storage_full = self.used_bytes >= self.policy.max_gib * GIB or (
+                wal.exists() and wal.stat().st_size >= WAL_BUDGET)
             self.next_maintenance = now + 10
+        if self.storage_full:
+            self.pending.clear()
         stats = defaultdict(lambda: [0, 0, 0, 0.0])
         for room, received, cmd, _ in self.pending:
             row = stats[room]
@@ -147,6 +201,64 @@ class MessageStore:
             self.db.execute('INSERT OR REPLACE INTO message_worker VALUES (1,?,?,?)',
                             (now, self.paused_until, self.storage_full))
         self.pending.clear()
+
+    def reload_policy(self, *, persist=False):
+        if self.config is None:
+            return
+        try:
+            policy = StoragePolicy.read(self.config)
+            if persist or policy != self.policy:
+                durable_json(self.policy_state, asdict(policy))
+            self.policy = policy
+        except (OSError, ValueError) as error:
+            if self.config_error != str(error):
+                LOG.warning('存储配置重载失败，继续使用上一份有效配置：%s', type(error).__name__)
+            self.config_error = str(error)
+        else:
+            self.config_error = None
+
+    def reserve_storage_alert(self, now):
+        if not self.policy.alert_command or self.used_bytes < self.policy.alert_gib * GIB:
+            return None
+        try:
+            try:
+                previous = json.loads(self.alert_state.read_text())['last_attempt']
+            except FileNotFoundError:
+                previous = 0
+            if type(previous) is not int or previous < 0:
+                raise ValueError('无效的告警账本')
+            # Allow for the previous command's full delivery window before the next attempt.
+            if now - previous < ALERT_COOLDOWN + ALERT_SEND_TIMEOUT:
+                return None
+            # Reserve before sending, including ambiguous failures, so restarts cannot duplicate an email.
+            durable_json(self.alert_state, {'last_attempt': now})
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            LOG.error('无法登记纯消息存储告警：%s', type(error).__name__)
+            return None
+        used = self.used_bytes / GIB
+        return (*self.policy.alert_command, '--subject', 'B 站纯消息库接近存储上限', '--html',
+                f'<p>纯消息库已使用 {used:.2f} GiB。告警线 {self.policy.alert_gib} GiB，'
+                f'停写线 {self.policy.max_gib} GiB。持续超线时，12 小时后才会再提醒。</p>',
+                '--idempotency-key', f'bili-message-storage:{now}')
+
+
+async def send_storage_alert(command):
+    try:
+        process = await asyncio.create_subprocess_exec(*command, stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        try:
+            status = await asyncio.wait_for(process.wait(), ALERT_SEND_TIMEOUT)
+        finally:
+            if process.returncode is None:
+                with suppress(ProcessLookupError):
+                    process.kill()
+                await process.wait()
+        if status:
+            LOG.error('纯消息存储告警邮件发送失败，退出码 %s', status)
+        else:
+            LOG.info('纯消息存储告警邮件已交付发送命令')
+    except (OSError, TimeoutError) as error:
+        LOG.error('纯消息存储告警邮件发送失败：%s', type(error).__name__)
 
 
 def dashboard(path: Path) -> dict:
@@ -257,9 +369,15 @@ async def collect(store, rooms, client, *, poll_seconds=45, active_limit=300):
             retry_at[room] = time.monotonic() + (600 if reason == 'refused' else 60)
 
     async def tick():
-        while True:
-            store.flush()
-            await asyncio.sleep(2)
+        async with asyncio.TaskGroup() as alerts:
+            next_check = 0.0
+            while True:
+                store.flush()
+                if time.monotonic() >= next_check:
+                    next_check = time.monotonic() + 10
+                    if command := store.reserve_storage_alert(int(time.time())):
+                        alerts.create_task(send_storage_alert(command))
+                await asyncio.sleep(2)
 
     async def reconcile():
         while True:
@@ -321,6 +439,7 @@ def main():
     run = sub.add_parser('collect')
     run.add_argument('--database', type=Path, required=True)
     run.add_argument('--rooms', type=Path, required=True, help='JSON array of [canonical room id, appearances]')
+    run.add_argument('--storage-config', type=Path, help='private JSON configuration, hot reloaded')
     run.add_argument('--active-limit', type=int, default=300)
     run.add_argument('--seconds', type=int, help='bounded test run')
     select = sub.add_parser('shortlist')
@@ -358,7 +477,7 @@ def main():
 
         async def run_worker():
             client = DirectClient()
-            store = MessageStore(args.database)
+            store = MessageStore(args.database, args.storage_config)
             task = asyncio.current_task()
             asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
             try:

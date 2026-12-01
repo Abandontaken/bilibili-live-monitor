@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sqlite3
 import time
 from contextlib import closing
@@ -7,9 +8,64 @@ import pytest
 from fastapi.testclient import TestClient
 
 from bilibili_live_monitor.dashboard_gateway import create_gateway
-from bilibili_live_monitor.message_fleet import MessageStore, collect, dashboard, replay, shortlist
+from bilibili_live_monitor.message_fleet import (
+    ALERT_COOLDOWN,
+    ALERT_SEND_TIMEOUT,
+    GIB,
+    MessageStore,
+    collect,
+    dashboard,
+    replay,
+    shortlist,
+)
 from bilibili_live_monitor.rotation import RoomStatusRefused
 from bilibili_live_monitor.warehouse_protocol import uid_md5
+
+
+def test_storage_policy_reload_and_alert_cooldown_survive_restart(tmp_path):
+    config = tmp_path / 'storage.json'
+    config.write_text(json.dumps({'max_gib': 400, 'alert_gib': 390, 'alert_command': ['/fake/mail']}))
+    config.chmod(0o600)
+    path = tmp_path / 'messages.db'
+    now = int(time.time())
+    store = MessageStore(path, config)
+    with closing(store.db):
+        store.used_bytes = 390 * GIB - 1
+        assert store.reserve_storage_alert(now) is None
+        store.used_bytes += 1
+        first = store.reserve_storage_alert(now)
+        assert first[0] == '/fake/mail'
+        assert '390.00 GiB' in first[-3]
+        config.write_text('{')
+        store.reload_policy()
+        assert store.policy.max_gib == 400
+        config.write_text(json.dumps({'max_gib': 420, 'alert_gib': 410, 'alert_command': ['/fake/mail']}))
+        store.reload_policy()
+        assert store.policy.max_gib == 420
+        assert store.reserve_storage_alert(now + ALERT_COOLDOWN) is None
+    config.write_text('{')
+    reopened = MessageStore(path, config)
+    with closing(reopened.db):
+        assert reopened.policy.max_gib == 420
+        reopened.used_bytes = 410 * GIB
+        assert reopened.reserve_storage_alert(now + ALERT_COOLDOWN + ALERT_SEND_TIMEOUT - 1) is None
+        assert reopened.reserve_storage_alert(now + ALERT_COOLDOWN + ALERT_SEND_TIMEOUT)[-1] != first[-1]
+
+
+def test_lowering_storage_limit_discards_pending_batch(tmp_path, monkeypatch):
+    monkeypatch.setattr('bilibili_live_monitor.message_fleet.GIB', 4096)
+    config = tmp_path / 'storage.json'
+    config.write_text('{"max_gib":400,"alert_gib":390}')
+    config.chmod(0o600)
+    store = MessageStore(tmp_path / 'messages.db', config)
+    with closing(store.db):
+        store.configure([('123456', 2)])
+        store.packet('123456', {'cmd': 'DANMU_MSG'})
+        config.write_text('{"max_gib":2,"alert_gib":1}')
+        store.flush()
+        assert store.storage_full
+        assert store.db.execute('SELECT COUNT(*) FROM message_raw').fetchone() == (0,)
+        assert store.db.execute('SELECT packets FROM message_rooms').fetchone() == (0,)
 
 
 def test_split_databases_and_same_room_resolution(tmp_path):
