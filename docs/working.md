@@ -12,6 +12,8 @@
 
 ## 限时热门榜一次性查询
 
+- 纯消息守候：`python -m bilibili_live_monitor.message_fleet shortlist/collect/replay`。独立 SQLite 记录事件和连接窗口；回放复用现有去重，优先使用同房线索，既有身份库可选只读。统一网关配置 `message_database` 后在首页底部显示房间卡片、消息计数和连接状态；不返回原始报文或观众身份。
+
 - `bili-live hot-rank` 读取匿名限时热门榜并向 stdout 输出榜单、上一轮前三名和结榜倒计时。与常驻采集和定时调度独立，详见 `skills/bilibili-live-monitor/hot-rank.md`。
 
 ## 实时内容会话按需创建

@@ -215,6 +215,7 @@ def room_snapshot(state, platform, automation, instance, sessions=(), status_cac
 def create_gateway(config, *, transport=None, prewarm_archives=False):
     from .dashboard_resources import resource_url, yamon_metrics
     resources_url = resource_url(config.get('resources_url'))
+    message_database = config.get('message_database')
     instances = validate_instances(config['instances'])
     enable_prewarm = bool(prewarm_archives or config.get('prewarm_archives'))
     archive_cache = {}
@@ -430,6 +431,20 @@ def create_gateway(config, *, transport=None, prewarm_archives=False):
     async def instance_list():
         return [{'id': row['id'], 'label': row['label'], 'mode': row.get('mode', 'account'),
                   'base': f'instances/{row["id"]}/'} for row in instances.values()]
+
+    @app.get('/api/dashboard/message-fleet')
+    async def message_fleet():
+        import sqlite3
+
+        from .message_fleet import dashboard
+
+        if not message_database:
+            return {'enabled': False}
+        try:
+            data = await asyncio.to_thread(dashboard, Path(message_database))
+        except (OSError, sqlite3.Error) as error:
+            raise HTTPException(503, '纯消息监控暂不可用') from error
+        return JSONResponse({'enabled': True, **data}, headers={'Cache-Control': 'no-store'})
 
     @app.get('/api/dashboard/resources')
     async def system_resources():
