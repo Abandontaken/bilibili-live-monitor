@@ -5,6 +5,7 @@ import asyncio
 import fcntl
 import json
 import logging
+import os
 import signal
 import sqlite3
 import time
@@ -13,11 +14,16 @@ from contextlib import closing, nullcontext
 from pathlib import Path
 
 from .direct_client import DirectClient
+from .rotation import RoomStatusRefused
 from .time_utils import epoch, iso
 from .warehouse import open_readonly_sqlite
 from .warehouse_protocol import extract_raw_identities, extract_session_events, first_char, uid_crc32, uid_md5
 
 LOG = logging.getLogger(__name__)
+APP_ID = 0x424D5347
+TABLES = {'message_rooms', 'message_raw', 'message_connections', 'message_worker'}
+RAW_TTL = 30 * 86400
+RAW_BUDGET = 4 * 1024 ** 3
 KEEP = frozenset({
     'SEND_GIFT', 'SEND_GIFT_V2', 'COMBO_SEND', 'GUARD_BUY', 'SUPER_CHAT_MESSAGE',
     'USER_TOAST_MSG', 'USER_TOAST_MSG_V2', 'ONLINE_RANK_V3', 'ONLINE_RANK_COUNT',
@@ -36,11 +42,13 @@ CREATE TABLE IF NOT EXISTS message_raw (
   command TEXT NOT NULL, payload TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS message_room_time ON message_raw(room_id,received,id);
+CREATE INDEX IF NOT EXISTS message_expiry ON message_raw(received);
 CREATE TABLE IF NOT EXISTS message_connections (
   id INTEGER PRIMARY KEY, room_id TEXT NOT NULL, opened REAL NOT NULL,
   closed REAL, reason TEXT
 );
-CREATE TABLE IF NOT EXISTS message_worker (id INTEGER PRIMARY KEY CHECK(id=1), heartbeat REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS message_worker (id INTEGER PRIMARY KEY CHECK(id=1), heartbeat REAL NOT NULL,
+  paused_until REAL NOT NULL, storage_full INTEGER NOT NULL);
 '''
 
 
@@ -55,10 +63,22 @@ def shortlist(rank_db: Path, limit: int, excluded: set[int]) -> list[tuple[str, 
 
 class MessageStore:
     def __init__(self, path: Path):
+        self.path = path
         self.db = sqlite3.connect(path, timeout=2)
-        self.db.execute('PRAGMA journal_mode=WAL')
-        self.db.executescript(SCHEMA)
+        try:
+            tables = {r[0] for r in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            app_id = self.db.execute('PRAGMA application_id').fetchone()[0]
+            if (tables or app_id) and (tables != TABLES or app_id != APP_ID):
+                raise ValueError('拒绝写入非纯消息库')
+            self.db.execute('PRAGMA journal_mode=WAL')
+            self.db.executescript(f'BEGIN; {SCHEMA} PRAGMA application_id={APP_ID}; COMMIT;')
+        except BaseException:
+            self.db.close()
+            raise
         self.pending = []
+        self.paused_until = 0.0
+        self.storage_full = False
+        self.next_maintenance = 0.0
 
     def configure(self, rooms):
         with self.db:
@@ -85,6 +105,8 @@ class MessageStore:
                             (time.time(), reason, connection))
 
     def packet(self, room, packet, received=None):
+        if self.storage_full:
+            return
         cmd = str(packet.get('cmd') or '').split(':', 1)[0]
         if cmd not in KEEP and cmd != 'DANMU_MSG':
             return
@@ -94,6 +116,18 @@ class MessageStore:
             self.flush()
 
     def flush(self):
+        now = time.time()
+        if now >= self.next_maintenance:
+            with self.db:
+                self.db.execute('DELETE FROM message_raw WHERE id IN (SELECT id FROM message_raw '
+                                'WHERE received<? ORDER BY received LIMIT 10000)', (now - RAW_TTL,))
+            pages = self.db.execute('PRAGMA page_count').fetchone()[0]
+            free = self.db.execute('PRAGMA freelist_count').fetchone()[0]
+            size = self.db.execute('PRAGMA page_size').fetchone()[0]
+            wal = self.path.with_suffix(self.path.suffix + '-wal')
+            self.storage_full = (pages - free) * size >= RAW_BUDGET or (
+                wal.exists() and wal.stat().st_size >= RAW_BUDGET // 8)
+            self.next_maintenance = now + 10
         stats = defaultdict(lambda: [0, 0, 0, 0.0])
         for room, received, cmd, _ in self.pending:
             row = stats[room]
@@ -107,18 +141,23 @@ class MessageStore:
             self.db.executemany('''UPDATE message_rooms SET packets=packets+?,danmaku=danmaku+?,
                 gift_packets=gift_packets+?,last_packet=MAX(COALESCE(last_packet,0),?) WHERE room_id=?''',
                 [(*counts, room) for room, counts in stats.items()])
-            self.db.execute('INSERT OR REPLACE INTO message_worker VALUES (1,?)', (time.time(),))
+            self.db.execute('INSERT OR REPLACE INTO message_worker VALUES (1,?,?,?)',
+                            (now, self.paused_until, self.storage_full))
         self.pending.clear()
 
 
 def dashboard(path: Path) -> dict:
     with closing(open_readonly_sqlite(path)) as db:
         db.row_factory = sqlite3.Row
-        heartbeat = db.execute('SELECT heartbeat FROM message_worker WHERE id=1').fetchone()
-        rows = [dict(row) for row in db.execute('''SELECT room_id,label,appearances,status,last_packet,
-            packets,danmaku,gift_packets FROM message_rooms WHERE appearances>=2 ORDER BY appearances DESC,room_id''')]
+        heartbeat = db.execute('SELECT heartbeat,paused_until,storage_full FROM message_worker WHERE id=1').fetchone()
+        rows = [dict(row) for row in db.execute('''SELECT room_id,label,appearances,
+            CASE WHEN status != 'connected' AND COALESCE(updated,0) < ? THEN 'checking' ELSE status END AS status,
+            last_packet,
+            packets,danmaku,gift_packets FROM message_rooms WHERE appearances>=2 ORDER BY appearances DESC,room_id''',
+                (time.time() - 180,))]
     online = heartbeat is not None and time.time() - heartbeat[0] < 20
-    return {'online': online, 'rooms': rows}
+    return {'online': online, 'rooms': rows, 'paused': bool(heartbeat and heartbeat[1] > time.time()),
+            'storage_full': bool(heartbeat and heartbeat[2])}
 
 
 def replay(path: Path, room: str, start: float, stop: float, warehouse: Path | None = None) -> list[dict]:
@@ -182,7 +221,8 @@ async def collect(store, rooms, client, *, poll_seconds=45, active_limit=300):
     store.configure(rooms)
     tasks = {}
     retry_at = {}
-    delay = 0
+    def pause():
+        store.paused_until = max(store.paused_until, time.time() + 600)
 
     async def watch(room):
         connection = None
@@ -198,10 +238,14 @@ async def collect(store, rooms, client, *, poll_seconds=45, active_limit=300):
 
         try:
             await client.acquire_handshake_slot()
+            if store.paused_until > time.time():
+                return
             await client.stream_danmaku(room, on_message)
             reason = 'disconnected'
         except Exception as error:
             reason = 'refused' if 'refused' in str(error) else 'disconnected'
+            if reason == 'refused':
+                pause()
             LOG.warning('room %s: %s', room, reason)
         finally:
             if connection is not None:
@@ -215,17 +259,26 @@ async def collect(store, rooms, client, *, poll_seconds=45, active_limit=300):
             await asyncio.sleep(2)
 
     async def reconcile():
-        nonlocal delay
         while True:
             for room, task in list(tasks.items()):
                 if task.done():
                     task.result()
                     del tasks[room]
-            try:
-                # Batch the existing status endpoint and limit the scope of a single failing response.
+            if store.paused_until <= time.time():
                 for offset in range(0, len(rooms), 40):
+                    if store.paused_until > time.time():
+                        break
                     batch = rooms[offset:offset + 40]
-                    states = await client.room_statuses([{'url': rid} for rid, _ in batch])
+                    try:
+                        states = await client.room_statuses([{'url': rid} for rid, _ in batch], status_only=True)
+                    except RoomStatusRefused:
+                        pause()
+                        LOG.warning('room status polling refused; pausing fleet')
+                        break
+                    except Exception as error:
+                        LOG.warning('room status batch failed: %s', type(error).__name__)
+                        await asyncio.sleep(1)
+                        continue
                     for rid, _ in batch:
                         state = states.get(rid, {})
                         live = state.get('live_status')
@@ -246,11 +299,7 @@ async def collect(store, rooms, client, *, poll_seconds=45, active_limit=300):
                             else:
                                 store.state(rid, 'queued', label)
                     await asyncio.sleep(1)
-                delay = 0
-            except Exception as error:
-                LOG.warning('room status polling failed: %s', type(error).__name__)
-                delay = min(600, max(60, 2 * delay))
-            await asyncio.sleep(max(poll_seconds, delay))
+            await asyncio.sleep(poll_seconds)
 
     try:
         async with asyncio.TaskGroup() as group:
@@ -299,11 +348,10 @@ def main():
                            and type(n) is int and n >= 2 for r, n in rooms)
                 or not 1 <= args.active_limit <= 300 or (args.seconds is not None and args.seconds <= 0)):
             parser.error('房号或运行上限不合法')
-        if args.database.exists():
-            with closing(open_readonly_sqlite(args.database)) as db:
-                tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            if tables and 'message_rooms' not in tables:
-                parser.error('拒绝写入非纯消息库')
+        args.database = args.database.resolve()
+        if args.database.parent.stat().st_mode & 0o077:
+            parser.error('纯消息库目录须为私有目录（权限 0700）')
+        os.umask(0o077)
 
         async def run_worker():
             client = DirectClient()
@@ -322,6 +370,10 @@ def main():
         logging.basicConfig(level=logging.INFO)
         with args.database.with_suffix(args.database.suffix + '.lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for suffix in ('', '-wal', '-shm'):
+                candidate = Path(str(args.database) + suffix)
+                if candidate.exists() and candidate.stat().st_mode & 0o077:
+                    parser.error('纯消息库及其侧文件须为私有文件（权限 0600）')
             asyncio.run(run_worker())
 
 

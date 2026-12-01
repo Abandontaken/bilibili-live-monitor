@@ -3,7 +3,7 @@ import './message-fleet.css';
 
 type Room = {room_id:string;label:string;appearances:number;status:string;last_packet:number|null;
   packets:number;danmaku:number;gift_packets:number};
-type Fleet = {enabled:false} | {enabled:true;online:boolean;rooms:Room[]};
+type Fleet = {enabled:false} | {enabled:true;online:boolean;paused:boolean;storage_full:boolean;rooms:Room[]};
 const labels: Record<string,string> = {connected:'采集中', waiting:'守候中', checking:'查播中',
   connecting:'连接中', queued:'排队中', disconnected:'断线待重连', refused:'暂缓重连', alias:'短号待核对'};
 
@@ -36,7 +36,8 @@ export function MessageFleet(){
   const pages=Math.max(1,Math.ceil(matching.length/24));
   const current=Math.min(page,pages-1);
   return <section className="fleet-panel" aria-label="热门榜纯消息监控">
-    <header><div><h2>热门榜 · 纯消息监控</h2><p>{rooms.length} 房 · {live ? `${rooms.filter(r=>r.status==='connected').length} 房采集中` : '采集状态暂不可用'} · 仅互动消息</p></div>
+    <header><div><h2>热门榜 · 纯消息监控</h2><p>{rooms.length} 房 · {!live ? '采集状态暂不可用' : data?.enabled && data.storage_full ? '存储已满，暂停记录' : `${rooms.filter(r=>r.status==='connected').length} 房已连接`} · 仅互动消息</p>
+      {live && data?.enabled && data.paused && <small>平台暂时拒绝请求，已暂停新连接</small>}</div>
       <div className="fleet-filters"><input aria-label="搜索房间" placeholder="搜索主播或房号" value={filter} onChange={e=>{setFilter(e.target.value);setPage(0);}}/>
         <label><input type="checkbox" checked={onlyLive} onChange={e=>{setOnlyLive(e.target.checked);setPage(0);}}/>仅采集中</label></div></header>
     <div className="fleet-grid">{matching.slice(current*24,current*24+24).map(r=><article key={r.room_id} className="fleet-card">
