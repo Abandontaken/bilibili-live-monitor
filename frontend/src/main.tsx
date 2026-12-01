@@ -13,6 +13,7 @@ import {RoomLinks} from './RoomLinks';
 import {RoomTrend} from './RoomTrend';
 import {RoomPeriodMetrics} from './RoomPeriodMetrics';
 import {SystemResources} from './SystemResources';
+import {MessageFleet} from './MessageFleet';
 
 type Segment = {seq:number; start_utc:string; end_utc:string; text:string; status:string;
   queue_wait_ms:number; infer_ms:number; rms_dbfs:number; error:string|null; coverage_ratio?:number|null};
@@ -357,7 +358,7 @@ export function App(){
   if(instances===null)return <main>正在连接监控实例…</main>;
    if(!instances.length)return <AutomationProvider><SingleApp/></AutomationProvider>;
    return <div className="dashboard-shell"><SystemHealth instances={instances} reports={reports}/>{instances.map(instance=><section key={instance.id} aria-label={instance.label}>
-    <InstanceProvider instance={instance}>{instance.mode==='anonymous'?<SingleApp onState={report}/>:<AutomationProvider><SingleApp onState={report}/></AutomationProvider>}</InstanceProvider></section>)}</div>;
+     <InstanceProvider instance={instance}>{instance.mode==='anonymous'?<SingleApp onState={report}/>:<AutomationProvider><SingleApp onState={report}/></AutomationProvider>}</InstanceProvider></section>)}<MessageFleet/></div>;
 }
 const archiveRoute=window.location.pathname.match(/^(.*\/instances\/[^/]+\/)rooms\/(\d+)\/$/);
 const rootElement=document.getElementById('root');

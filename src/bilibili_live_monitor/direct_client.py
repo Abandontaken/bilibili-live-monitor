@@ -449,7 +449,7 @@ class DirectClient:
             'cover_url': cover_url,
         }
 
-    async def room_statuses(self, candidates: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    async def room_statuses(self, candidates: list[dict[str, Any]], *, status_only=False) -> dict[str, dict[str, Any]]:
         """免 CDP 批量查询候选开播状态与长短房号映射，契约对齐 room_status.room_statuses。"""
         queries = list(candidates) + [{'url': c['room_id']} for c in candidates if c.get('room_id')]
         ids = list(dict.fromkeys(room_url(str(c['url'])).rsplit('/', 1)[-1] for c in queries))
@@ -482,6 +482,8 @@ class DirectClient:
                         continue
                     raise
 
+        if status_only:
+            return result
         # 若个别短号未被 getRoomBaseInfo 直接返回，或在线房间缺少格式化开播时间，用 room_init 精确补齐。
         checked: set[str] = set()
         for rid in ids:
@@ -747,6 +749,7 @@ class DirectClient:
         danmu_info: tuple[GuestIdentity, str, list[dict[str, Any]]] | None = None,
         heartbeat_seconds: float = 30.0,
         idle_timeout: float = 120.0,
+        allow_connect: Callable[[], bool] | None = None,
     ) -> None:
         """建立 WSS 弹幕连接，完成 Op7/Op8 认证、Op2 心跳及 Op5 原始广播流式解包。"""
         rid = int(real_room_id)
@@ -758,6 +761,8 @@ class DirectClient:
             port = int(entry.get('wss_port') or 443)
             use_tls = bool(entry.get('use_tls', True))
             await self.acquire_ws_connect_slot()
+            if allow_connect is not None and not allow_connect():
+                return
             try:
                 ws = await MinimalAsyncWebSocket.connect(
                     host,
