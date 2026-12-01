@@ -40,6 +40,40 @@ def test_grouped_talk_keeps_capture_gap_visible(monkeypatch):
     assert any(b['label'] == 'unknown' and b['start'] == start+30 and b['end'] == start+65 for b in bands)
 
 
+def test_activity_table_preserves_accounting_and_explains_gaps():
+    from test_activity_summary import at, gift, window
+
+    from bilibili_live_monitor.activity_summary import (
+        accounting_errors,
+        summarize_activity,
+        summarize_session,
+    )
+    from bilibili_live_monitor.live_share import epoch, render_snapshot
+    from bilibili_live_monitor.warehouse_remote_backfill import _update_html
+
+    source = {'raw': [(at(0), 'ROOM_REAL_TIME_MESSAGE_UPDATE', {'data': {'fans': 10}})],
+              'items': [gift(20.01, 'in-gap')], 'segments': []}
+    result = snapshot(source)
+    result.update(session_start=at(0), updated_at=at(60), phase='completed', activity=[
+        window(0, 10), window(10.02, 20), window(20.02, 30), window(28, 30, '测试歌'),
+        {**window(30, 35), 'music_source': 'recording'}, window(40, 50)])
+    result['coverage'] = [[w['start'], w['end']] for w in result['activity']] + [[at(35), at(39)]]
+    rows = summarize_activity(source, result['activity'], epoch(at(60)), completed=True, start=epoch(at(0)))
+    for r in rows:
+        r['gift_value_yuan'] = r['gift_amount_yuan']
+    result.update(activity_summary=rows, session_summary=summarize_session(source))
+    assert accounting_errors(result) == []
+    assert sum(r['gift_count'] for r in rows if r['kind'] == 'unclassified') == 1
+    page = render_snapshot(result)
+    assert page.count('<tr hidden>') == 1
+    assert '<tr><td>08:00:20.000000–08:00:20.020000</td><td>无内容记录</td>' in page
+    assert '<td>内容未分类／内容标注冲突</td>' in page
+    changed = [{**r, 'gift_users': 2} if r['gift_count'] else r for r in rows]
+    updated = _update_html(page, result, result['gift_summary'], changed)
+    assert updated.count('<tr hidden>') == 1
+    assert updated != page
+
+
 def test_only_requested_metrics_are_exported_and_counts_are_distinct():
     result = snapshot({'raw': [(NOW, 'ONLINE_RANK_COUNT', {'data': {'online_count': 21, 'count': 50}}),
                                (NOW, 'WATCHED_CHANGE', {'data': {'num': 75}})],
