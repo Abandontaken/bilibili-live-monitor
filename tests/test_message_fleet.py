@@ -71,7 +71,8 @@ async def test_collect_has_no_media_or_asr_dependency_and_closes_connection(tmp_
             assert status_only
             return {row['url']: {'room_id': row['url'], 'live_status': 1} for row in rows}
 
-        async def stream_danmaku(self, room, callback):
+        async def stream_danmaku(self, room, callback, *, allow_connect):
+            assert allow_connect()
             callback({'kind': 'transport', 'state': 'connected'})
             callback({'kind': 'raw_event', 'packet': {'cmd': 'DANMU_MSG:4:0', 'info': []}})
             received.set()
@@ -120,7 +121,8 @@ async def test_fleet_batch_failure_then_refusal(tmp_path):
                 raise RoomStatusRefused('rate limited')
             return {r['url']: {'room_id': r['url'], 'live_status': int(r['url'] == '100041')} for r in rows}
 
-        async def stream_danmaku(self, room, callback):
+        async def stream_danmaku(self, room, callback, *, allow_connect):
+            assert allow_connect()
             streams.append(room)
             await asyncio.Future()
 
@@ -136,3 +138,6 @@ async def test_fleet_batch_failure_then_refusal(tmp_path):
         assert streams == ['100041']
         assert dashboard(path)['paused'] is True
         assert len(dashboard(path)['rooms']) == 300
+    reopened = MessageStore(path)
+    with closing(reopened.db):
+        assert reopened.paused_until > time.time()

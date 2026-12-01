@@ -749,6 +749,7 @@ class DirectClient:
         danmu_info: tuple[GuestIdentity, str, list[dict[str, Any]]] | None = None,
         heartbeat_seconds: float = 30.0,
         idle_timeout: float = 120.0,
+        allow_connect: Callable[[], bool] | None = None,
     ) -> None:
         """建立 WSS 弹幕连接，完成 Op7/Op8 认证、Op2 心跳及 Op5 原始广播流式解包。"""
         rid = int(real_room_id)
@@ -760,6 +761,8 @@ class DirectClient:
             port = int(entry.get('wss_port') or 443)
             use_tls = bool(entry.get('use_tls', True))
             await self.acquire_ws_connect_slot()
+            if allow_connect is not None and not allow_connect():
+                return
             try:
                 ws = await MinimalAsyncWebSocket.connect(
                     host,

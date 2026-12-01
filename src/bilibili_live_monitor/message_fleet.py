@@ -76,7 +76,8 @@ class MessageStore:
             self.db.close()
             raise
         self.pending = []
-        self.paused_until = 0.0
+        previous = self.db.execute('SELECT paused_until FROM message_worker WHERE id=1').fetchone()
+        self.paused_until = previous[0] if previous else 0.0
         self.storage_full = False
         self.next_maintenance = 0.0
 
@@ -125,6 +126,8 @@ class MessageStore:
             free = self.db.execute('PRAGMA freelist_count').fetchone()[0]
             size = self.db.execute('PRAGMA page_size').fetchone()[0]
             wal = self.path.with_suffix(self.path.suffix + '-wal')
+            if wal.exists() and wal.stat().st_size >= RAW_BUDGET // 8:
+                self.db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
             self.storage_full = (pages - free) * size >= RAW_BUDGET or (
                 wal.exists() and wal.stat().st_size >= RAW_BUDGET // 8)
             self.next_maintenance = now + 10
@@ -240,7 +243,7 @@ async def collect(store, rooms, client, *, poll_seconds=45, active_limit=300):
             await client.acquire_handshake_slot()
             if store.paused_until > time.time():
                 return
-            await client.stream_danmaku(room, on_message)
+            await client.stream_danmaku(room, on_message, allow_connect=lambda: store.paused_until <= time.time())
             reason = 'disconnected'
         except Exception as error:
             reason = 'refused' if 'refused' in str(error) else 'disconnected'
