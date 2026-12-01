@@ -6,7 +6,7 @@ from .gift_value import VALUE_BASIS, gift_value
 from .time_utils import epoch, iso
 
 
-def content_spans(activity, *, start=None, end=None):
+def content_spans(activity, *, start=None, end=None, explain=False):
     """将内容标签规范为互斥区间；冲突、隐藏内容和缺口不猜归属。"""
     rows = [(epoch(r['start']), epoch(r['end']), r) for r in activity
             if epoch(r['end']) > epoch(r['start'])]
@@ -39,10 +39,13 @@ def content_spans(activity, *, start=None, end=None):
             active[key] += action
         keys = {key for key, count in active.items() if count > 0}
         kind, title = next(iter(keys)) if len(keys) == 1 else ('unclassified', None)
-        if spans and (spans[-1]['kind'], spans[-1]['title']) == (kind, title):
+        details = ({'reason': 'gap' if not keys else 'conflict' if len(keys) > 1 else 'unclassified'}
+                   if explain and kind == 'unclassified' else {})
+        if (spans and (spans[-1]['kind'], spans[-1]['title']) == (kind, title)
+                and spans[-1].get('reason') == details.get('reason')):
             spans[-1]['end'] = b
         else:
-            spans.append({'start': a, 'end': b, 'kind': kind, 'title': title})
+            spans.append({'start': a, 'end': b, 'kind': kind, 'title': title, **details})
     return spans
 
 
