@@ -11,7 +11,7 @@ import sqlite3
 import time
 from collections import Counter, defaultdict
 from contextlib import closing, nullcontext, suppress
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from .deployment import atomic
@@ -79,6 +79,15 @@ class StoragePolicy:
         return cls(limit, threshold, tuple(command))
 
 
+def durable_json(path, data):
+    atomic(path, data)
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def shortlist(rank_db: Path, limit: int, excluded: set[int]) -> list[tuple[str, int]]:
     with closing(open_readonly_sqlite(rank_db)) as db:
         rows = db.execute('''SELECT e.room_id, COUNT(DISTINCT e.slot_utc) AS appearances
@@ -92,10 +101,19 @@ class MessageStore:
     def __init__(self, path: Path, config: Path | None = None):
         self.path = path
         self.config = config
-        self.policy = StoragePolicy.read(config) if config is not None else StoragePolicy()
+        self.policy = StoragePolicy()
         self.config_error = None
+        self.policy_state = path.with_suffix(path.suffix + '.storage-policy.json')
         self.alert_state = path.with_suffix(path.suffix + '.alert.json')
         self.used_bytes = 0
+        if config is not None:
+            try:
+                self.policy = StoragePolicy.read(self.policy_state)
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError):
+                LOG.warning('无法读取纯消息库上次有效的存储配置')
+            self.reload_policy(persist=True)
         self.db = sqlite3.connect(path, timeout=2)
         try:
             tables = {r[0] for r in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -165,6 +183,8 @@ class MessageStore:
             self.storage_full = self.used_bytes >= self.policy.max_gib * GIB or (
                 wal.exists() and wal.stat().st_size >= WAL_BUDGET)
             self.next_maintenance = now + 10
+        if self.storage_full:
+            self.pending.clear()
         stats = defaultdict(lambda: [0, 0, 0, 0.0])
         for room, received, cmd, _ in self.pending:
             row = stats[room]
@@ -182,11 +202,14 @@ class MessageStore:
                             (now, self.paused_until, self.storage_full))
         self.pending.clear()
 
-    def reload_policy(self):
+    def reload_policy(self, *, persist=False):
         if self.config is None:
             return
         try:
-            self.policy = StoragePolicy.read(self.config)
+            policy = StoragePolicy.read(self.config)
+            if persist or policy != self.policy:
+                durable_json(self.policy_state, asdict(policy))
+            self.policy = policy
         except (OSError, ValueError) as error:
             if self.config_error != str(error):
                 LOG.warning('存储配置重载失败，继续使用上一份有效配置：%s', type(error).__name__)
@@ -208,7 +231,7 @@ class MessageStore:
             if now - previous < ALERT_COOLDOWN + ALERT_SEND_TIMEOUT:
                 return None
             # Reserve before sending, including ambiguous failures, so restarts cannot duplicate an email.
-            atomic(self.alert_state, {'last_attempt': now})
+            durable_json(self.alert_state, {'last_attempt': now})
         except (OSError, ValueError, TypeError, KeyError) as error:
             LOG.error('无法登记纯消息存储告警：%s', type(error).__name__)
             return None
