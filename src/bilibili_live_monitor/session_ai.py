@@ -36,7 +36,7 @@ elif operation == 'create':
     if s.get('directory') != v['project'] or s.get('projectID') != project['id']:
         raise RuntimeError('OpenCode project mismatch')
     result = {'id': s['id']}
-elif operation in ('status', 'abort', 'children', 'submitted'):
+elif operation in ('status', 'abort', 'children', 'submitted', 'tree_idle'):
     params = {'directory': v['project']} if v.get('project') else {}
     s = call('GET', '/session/' + v['session'], params=params)
     directory = s['directory']
@@ -48,6 +48,11 @@ elif operation in ('status', 'abort', 'children', 'submitted'):
             p.get('type') == 'text' and v['marker'] in p.get('text', '') for p in m.get('parts', [])) for m in messages)
     elif operation == 'children':
         result = [child['id'] for child in call('GET', '/session/' + v['session'] + '/children', params={'directory': directory})]
+    elif operation == 'tree_idle':
+        children = call('GET', '/session/' + v['session'] + '/children', params={'directory': directory})
+        statuses = call('GET', '/session/status', params={'directory': directory})
+        result = all(statuses.get(i, {'type': 'idle'}).get('type') == 'idle'
+                     for i in [v['session'], *(child['id'] for child in children)])
     elif operation == 'status':
         result = call('GET', '/session/status', params={'directory': directory}).get(v['session'], {'type': 'idle'})
     else:

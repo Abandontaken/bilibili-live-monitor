@@ -1,0 +1,12 @@
+.fleet-panel { margin: 20px 0; padding: 16px; border: 1px solid #334155; border-radius: 12px; }
+.fleet-panel header, .fleet-card > div, .fleet-panel nav, .fleet-filters { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+.fleet-panel header, .fleet-card > div { justify-content:space-between; }
+.fleet-panel h2, .fleet-panel p { margin:0 0 6px; }
+.fleet-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr)); gap:8px; margin-top:12px; }
+.fleet-card { border:1px solid #334155; border-radius:8px; padding:9px; min-width:0; }
+.fleet-card a { color:inherit; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; }
+.fleet-card span { font-size:.76rem; }
+.fleet-card small { opacity:.8; }
+.fleet-card p { margin:5px 0; }
+.fleet-active { color:#34d399; }
+.fleet-panel nav { justify-content:center; margin-top:12px; }

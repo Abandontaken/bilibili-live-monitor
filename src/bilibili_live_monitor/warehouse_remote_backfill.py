@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 
 from . import warehouse_backfill as local_backfill
 from .activity_summary import render_gifters
+from .activity_table import row_views
 from .live_share import atomic_json
 from .live_share_control import load_config, source_at_cutoff, verify_snapshot
 from .session_runner import read_remote_artifact, verify_remote
@@ -155,7 +156,7 @@ def _apply(config, workflow, pending, transaction):
 
 
 def _replace_section(page, section_id, transform):
-    pattern = re.compile(r'(<section id="' + section_id + r'">).*?</section>', re.S)
+    pattern = re.compile(r'(<section id="' + section_id + r'"(?: data-activity-display="2")?>).*?</section>', re.S)
     result, count = pattern.subn(lambda match: transform(match.group()), page)
     if count != 1:
         raise ValueError('页面汇总区块不存在或重复')
@@ -191,22 +192,29 @@ def _update_html(page, previous, gifts, activity):
         table = re.search(r'<tbody>(.*?)</tbody>', section, re.S)
         if table is None:
             raise ValueError('页面缺少活动表')
-        rows = iter(zip(previous['activity_summary'], activity, strict=True))
+        old_rows = previous['activity_summary']
+        modern = section.startswith('<section id="activity-summary" data-activity-display="2">')
+        old_views = row_views(previous, old_rows) if modern else ((*_period_title(r), False) for r in old_rows)
+        new_views = (row_views(previous, ({**old, **new} for old, new in zip(old_rows, activity, strict=True)))
+                     if modern else ((None, None, False) for _ in activity))
+        rows = iter(zip(old_rows, activity, old_views, new_views, strict=True))
 
         def row(match):
-            before, after = next(rows)
+            before, after, (period, title, hidden), (_, _, new_hidden) = next(rows)
             cells = list(re.finditer(r'<td(?: [^>]*)?>(.*?)</td>', match[0], re.S))
             if len(cells) != (6 if legacy else 7) or (not legacy and cells[4][1] != _users(before)):
                 raise ValueError('页面和快照的区间人数不一致')
-            if tuple(html.unescape(re.sub(r'<[^>]+>', '', cell[1])) for cell in cells[:2]) != _period_title(before):
+            if (tuple(html.unescape(re.sub(r'<[^>]+>', '', cell[1])) for cell in cells[:2]) != (period, title)
+                    or match[0].startswith('<tr hidden>') != hidden):
                 raise ValueError('页面和快照的区间身份不一致')
             if legacy:
                 at = cells[4].start()
                 return match[0][:at] + f'<td>{_users(after)}</td>' + match[0][at:]
             lo, hi = cells[4].span(1)
-            return match[0][:lo] + _users(after) + match[0][hi:]
+            updated = match[0][:lo] + _users(after) + match[0][hi:]
+            return ('<tr hidden>' if new_hidden else '<tr>') + updated[updated.index('>') + 1:]
 
-        body = re.sub(r'<tr>.*?</tr>', row, table[1], flags=re.S)
+        body = re.sub(r'<tr(?: hidden)?>.*?</tr>', row, table[1], flags=re.S)
         if next(rows, None) is not None:
             raise ValueError('页面和快照的区间数量不一致')
         lo, hi = table.span(1)
@@ -311,9 +319,7 @@ def backfill_remote_pages(warehouse, roots, *, execute=False):
     def load_dictionary():
         nonlocal dictionary
         if dictionary is None:
-            reader = (getattr(local_backfill, '_load_full_identity_dictionary', None)
-                      or local_backfill._load_identity_dictionary)
-            dictionary = reader(warehouse)[:3]
+            dictionary = local_backfill._load_identity_dictionary(warehouse)
         return dictionary
 
     for root in sorted({root.resolve() for root in roots}):

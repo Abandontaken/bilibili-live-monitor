@@ -204,6 +204,18 @@ def load_state(path: Path):
     return data
 
 
+def write_diagnostic(path, event, **fields):
+    """诊断只落在私有状态目录，日志故障不能影响打卡或防重。"""
+    try:
+        record = {'at_utc': datetime.now(timezone.utc).isoformat(), 'event': event, **fields}
+        line = (json.dumps(record, ensure_ascii=False) + '\n').encode('utf-8')
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        with os.fdopen(fd, 'ab') as handle:
+            handle.write(line)
+    except OSError:
+        pass
+
+
 def normalize_live_start(value):
     text = str(value or '').strip()
     if not text or text.startswith('0000-00-00'):
@@ -345,7 +357,8 @@ async def _cdp_preflight(context, config, *, timeout_ms_fn):
 async def run_checkin(config, payload, *, dry_run=False, playwright_factory=async_playwright,
                       send_chat_fn=send_chat, close_page_fn=close_page,
                       sleep_fn=asyncio.sleep, now_fn=time.time, monotonic_fn=time.monotonic,
-                      rng=random):
+                      rng=random, progress_fn=None):
+    progress = progress_fn or (lambda stage: None)
     if not isinstance(payload, dict):
         raise ValueError('通知事件JSON必须是对象')
 
@@ -427,6 +440,7 @@ async def run_checkin(config, payload, *, dry_run=False, playwright_factory=asyn
             'state_status': state.get('status', 'idle'),
         }
 
+    progress('lock')
     state_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = state_path.with_name(state_path.name + '.lock')
     with lock_path.open('a', encoding='utf-8') as lock_file:
@@ -455,17 +469,20 @@ async def run_checkin(config, payload, *, dry_run=False, playwright_factory=asyn
         if jitter > 0:
             await sleep_fn(jitter)
 
+        progress('playwright_start')
         pw_cm = playwright_factory()
         pw = await asyncio.wait_for(
             pw_cm.__aenter__(), timeout=min(5.0, remaining_budget_ms('启动Playwright') / 1000.0)
         )
         try:
+            progress('cdp_connect')
             browser = await pw.chromium.connect_over_cdp(
                 config['cdp_url'], timeout=min(8000, remaining_budget_ms('CDP连接'))
             )
             if not browser.contexts:
                 raise RuntimeError('CDP浏览器不存在可用上下文')
             context = browser.contexts[0]
+            progress('preflight')
             room_info = await _cdp_preflight(
                 context, config, timeout_ms_fn=lambda: remaining_budget_ms('进房前预检')
             )
@@ -499,6 +516,7 @@ async def run_checkin(config, payload, *, dry_run=False, playwright_factory=asyn
                     raise TimeoutError('打卡页面加载超时')
                 return max(500, remaining)
 
+            progress('create_page')
             page = await asyncio.wait_for(context.new_page(), timeout=remaining_page_ms() / 1000.0)
             sent_epoch = None
             ack = None
@@ -512,6 +530,7 @@ async def run_checkin(config, payload, *, dry_run=False, playwright_factory=asyn
                         page.add_init_script(MUTE_SCRIPT),
                         timeout=remaining_page_ms() / 1000.0,
                     )
+                    progress('load_room')
                     response = await page.goto(
                         f"https://live.bilibili.com/{config['room_id']}",
                         wait_until='domcontentloaded',
@@ -530,6 +549,7 @@ async def run_checkin(config, payload, *, dry_run=False, playwright_factory=asyn
                     if send_budget <= 1.0:
                         raise TimeoutError('发送前剩余执行预算不足')
 
+                    progress('send')
                     save_state(state_path, {
                         **state,
                         'status': 'sending',
@@ -594,6 +614,7 @@ async def run_checkin(config, payload, *, dry_run=False, playwright_factory=asyn
                     'history': history,
                 }
                 save_state(state_path, done_state)
+                progress('sent')
                 linger_budget = min(config['linger_seconds'], max(0.0, overall_deadline - monotonic_fn()))
                 if linger_budget > 0:
                     try:
@@ -602,6 +623,8 @@ async def run_checkin(config, payload, *, dry_run=False, playwright_factory=asyn
                         pass
             finally:
                 try:
+                    if sys.exc_info()[0] is None:
+                        progress('cleanup')
                     await _retire_temp_page(context, page, close_page_fn)
                 except Exception as error:
                     cleanup_error = f'{type(error).__name__}: {error}'
@@ -667,13 +690,29 @@ def main(args=None):
         parser = argparse.ArgumentParser(description='B站开播短驻静音打卡助手')
         _add_arguments(parser)
         args = parser.parse_args()
+    log_path = None
+    stage = 'input'
+    def progress(value):
+        nonlocal stage
+        stage = value
+        if log_path is not None:
+            write_diagnostic(log_path, 'stage', stage=value)
     try:
         config = load_checkin_config(args.config)
         payload = _read_event_payload(args, config)
-        result = asyncio.run(run_checkin(config, payload, dry_run=args.dry_run))
+        if not args.dry_run and payload.get('event') == 'live':
+            log_path = config['state_path'].with_name(config['state_path'].name + '.log.jsonl')
+            progress('start')
+        result = asyncio.run(run_checkin(config, payload, dry_run=args.dry_run, progress_fn=progress))
     except Exception as error:
+        if log_path is not None:
+            write_diagnostic(log_path, 'error', stage=stage, error_type=type(error).__name__,
+                             error=str(error)[:1000])
         print(f'{type(error).__name__}: {error}', file=sys.stderr)
         return 1
+    if log_path is not None:
+        write_diagnostic(log_path, 'result', status=result.get('status'),
+                         reason=result.get('reason'), receipt=result.get('id'))
     print(json.dumps(result, ensure_ascii=False))
     return 0
 

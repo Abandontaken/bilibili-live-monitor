@@ -1,6 +1,6 @@
 ---
 name: bilibili-live-monitor
-description: 在Apple Silicon Mac运行B站常驻录制平台，通过AI控制面管理目标与来源，保存媒体、转写与弹幕；支持已完成录像的H.265归档、历史回填及原片清理。
+description: 在Apple Silicon Mac运行B站常驻录制平台，通过AI控制面管理目标与来源，保存媒体、转写与弹幕；支持限时热门榜匿名查询、录像H.265归档、历史回填及原片清理。
 ---
 
 # B站多路直播监控
@@ -16,6 +16,8 @@ description: 在Apple Silicon Mac运行B站常驻录制平台，通过AI控制�
 从目标workspace的AGENTS.md或CLAUDE.md开始，沿路由找到skill索引，只注册本根skill。主机路径、运行目录与真实房间列表放本地私有overlay。公开仓库：<https://github.com/grapeot/bilibili-live-monitor>。
 
 ## AI 操作者入口
+
+需要查询 B 站限时热门榜、读取结榜倒计时或发现高分候选房时，见[限时热门榜](hot-rank.md)。`bili-live hot-rank` 只匿名查询一次并输出 JSON。
 
 已准备的双人PK视频需要补比分、倒计时与连线状态时，见[离线PK条回放](pk-bar.md)，使用 `pk-bar plan/render/verify`，不修改采集器。
 

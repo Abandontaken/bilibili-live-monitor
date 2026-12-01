@@ -1023,14 +1023,12 @@ def _compute_session_key(config: dict[str, Any]) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()[:24]
 
 
-def _transcript_basis(config: dict[str, Any], has_verified_reviews: bool) -> str:
+def _transcript_basis(config: dict[str, Any], has_verified_reviews: bool, talk_verified: bool) -> str:
     mode = config.get('content_mode', 'music')
     workspace = Path(config['workspace'])
     if mode == 'talk':
-        if config.get('talk_finalize'):
-            from . import talk_finalize
-            if talk_finalize.complete(config):
-                return 'finalized_talk'
+        if talk_verified:
+            return 'finalized_talk'
         return 'offline_asr' if config.get('offline_segments') else 'realtime_asr'
     if config.get('offline_segments'):
         if (workspace / 'finalize/completed.json').is_file() or has_verified_reviews:
@@ -1039,54 +1037,26 @@ def _transcript_basis(config: dict[str, Any], has_verified_reviews: bool) -> str
     return 'realtime_asr'
 
 
-def _ingest_completed_session(
-    wh: sqlite3.Connection,
-    warehouse_path: Path,
-    session_dir: Path,
-    source_by_db: dict[Path, str],
-    force_reingest: bool,
-    registry: _RoomRegistry | None = None,
-) -> dict[str, Any]:
-    wf_path = session_dir / 'workflow.json'
-    cfg_path = session_dir / 'config.json'
-    state_path = session_dir / 'state.json'
-    if not (wf_path.is_file() and cfg_path.is_file() and state_path.is_file()):
-        return {'status': 'skipped_incomplete'}
+def _completed_talk_rows(config):
+    if config.get('content_mode') == 'talk' and config.get('talk_finalize'):
+        from .talk_finalize import completed_rows
+        return completed_rows(config)
+    return None
 
-    workflow = json.loads(wf_path.read_text())
-    if workflow.get('stage') != 'completed':
-        return {'status': 'skipped_not_completed'}
 
-    config = load_config(cfg_path)
-    db_path = Path(config['database'])
-    assert_distinct_warehouse_path(warehouse_path, [db_path])
-    resolved_db = db_path.resolve()
+def _project_transcripts(config, skey, start_ts, cutoff_ts, talk_rows):
+    from .talk_finalize import overlay_revisions
 
-    skey = _compute_session_key(config)
-    existing = wh.execute(
-        'SELECT extractor_version FROM dim_sessions WHERE session_key = ?', (skey,)
-    ).fetchone()
-    if existing is not None and existing[0] == EXTRACTOR_VERSION and not force_reingest:
-        return {'status': 'skipped_already_ingested', 'session_key': skey}
-
-    state_data = json.loads(state_path.read_text())
-    start_ts = epoch(config['start_utc'])
-    cutoff_ts = min(float(state_data.get('cutoff', state_data.get('last_live_at', start_ts))), float(config['deadline']))
-    if cutoff_ts < start_ts:
-        raise ValueError(f'场次 {skey} 的截止时间早于开播时间')
-
-    source_instance = source_by_db.get(resolved_db) or ('anonymous' if config.get('local_only') else 'account')
-    room_id = str(config['room_id'])
-    platform_room_id = str(config.get('platform_room_id') or room_id)
-
-    # 1. 提取终审语音与歌曲区间 (fact_transcripts)，兼容 talk_finalize 精修文本与无 raw_events 早期库
-    session_source = scope_source(read_session_source(config), config['start_utc'], cutoff_ts)
     workspace = Path(config['workspace'])
-    corrections, _ = correction_context(
-        workspace,
-        session_source,
-        warehouse_database=config.get('warehouse_database'),
-    )
+    has_corrections = (workspace / 'transcript_corrections.json').is_file()
+    session_source = scope_source(read_session_source({
+        **config, '_skip_talk_revisions': True, '_talk_validation_only': not has_corrections,
+    }, end=iso(cutoff_ts + 1)), config['start_utc'], cutoff_ts)
+    if talk_rows is not None:
+        session_source = overlay_revisions(session_source, talk_rows)
+    corrections = {}
+    if has_corrections:
+        corrections, _ = correction_context(workspace, session_source, warehouse_database=config.get('warehouse_database'))
     annotations = read_annotations(workspace)
     known_songs = set(config.get('approved_songs', [])) | set(verified_titles(workspace))
     reviews_by_seq: dict[int, dict[str, Any]] = {}
@@ -1123,6 +1093,75 @@ def _ingest_completed_session(
             if isinstance(rev.get('song'), str) and rev['song'] in known_songs:
                 song_val = rev['song']
         transcript_rows.append((skey, seq, s_ts, e_ts, label_val, msrc_val, song_val, final_text))
+    return transcript_rows, has_verified_reviews
+
+
+def _insert_transcripts(wh, rows):
+    wh.executemany('''INSERT INTO fact_transcripts (
+        session_key, seq, start_ts, end_ts, activity_label, music_source, song_title, text
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)''', rows)
+
+
+def _ingest_completed_session(
+    wh: sqlite3.Connection,
+    warehouse_path: Path,
+    session_dir: Path,
+    source_by_db: dict[Path, str],
+    force_reingest: bool,
+    registry: _RoomRegistry | None = None,
+) -> dict[str, Any]:
+    wf_path = session_dir / 'workflow.json'
+    cfg_path = session_dir / 'config.json'
+    state_path = session_dir / 'state.json'
+    if not (wf_path.is_file() and cfg_path.is_file() and state_path.is_file()):
+        return {'status': 'skipped_incomplete'}
+
+    workflow = json.loads(wf_path.read_text())
+    if workflow.get('stage') != 'completed':
+        return {'status': 'skipped_not_completed'}
+
+    config = load_config(cfg_path)
+    db_path = Path(config['database'])
+    assert_distinct_warehouse_path(warehouse_path, [db_path])
+    resolved_db = db_path.resolve()
+
+    skey = _compute_session_key(config)
+    existing = wh.execute(
+        'SELECT extractor_version, transcript_basis, start_ts, cutoff_ts FROM dim_sessions WHERE session_key = ?',
+        (skey,),
+    ).fetchone()
+    current = existing is not None and existing[0] == EXTRACTOR_VERSION and not force_reingest
+    if current and not (existing[1] in ('realtime_asr', 'offline_asr') and config.get('content_mode') == 'talk'
+                        and config.get('talk_finalize')):
+        return {'status': 'skipped_already_ingested', 'session_key': skey}
+
+    talk_rows = _completed_talk_rows(config)
+    if current and talk_rows is None:
+        return {'status': 'skipped_already_ingested', 'session_key': skey}
+
+    state_data = json.loads(state_path.read_text())
+    start_ts = epoch(config['start_utc'])
+    cutoff_ts = min(float(state_data.get('cutoff', state_data.get('last_live_at', start_ts))), float(config['deadline']))
+    if cutoff_ts < start_ts:
+        raise ValueError(f'场次 {skey} 的截止时间早于开播时间')
+
+    # 范围不变时只刷新转写；若封口范围也变化，其他事实表须随场次一起重入。
+    transcript_rows, has_verified_reviews = _project_transcripts(config, skey, start_ts, cutoff_ts, talk_rows)
+    if current and (start_ts, cutoff_ts) == existing[2:]:
+        with wh:
+            changed = wh.execute('''UPDATE dim_sessions SET transcript_basis = 'finalized_talk', ingested_at_utc = ?
+                WHERE session_key = ? AND extractor_version = ? AND transcript_basis = ?
+                AND start_ts = ? AND cutoff_ts = ?''', (utc_now_iso(), skey, *existing)).rowcount
+            if changed:
+                wh.execute('DELETE FROM fact_transcripts WHERE session_key = ?', (skey,))
+                _insert_transcripts(wh, transcript_rows)
+        if changed:
+            return {'status': 'refreshed_talk_transcript', 'session_key': skey, 'transcripts': len(transcript_rows)}
+        return {'status': 'skipped_already_ingested', 'session_key': skey}
+
+    source_instance = source_by_db.get(resolved_db) or ('anonymous' if config.get('local_only') else 'account')
+    room_id = str(config['room_id'])
+    platform_room_id = str(config.get('platform_room_id') or room_id)
 
     # 2. 只读读取源库本场窗口事件，保留原始协议线索
     raw_rows: list[tuple[int, str, str, dict[str, Any]]] = []
@@ -1264,7 +1303,7 @@ def _ingest_completed_session(
         *(r[3] for r in existing_room_rows),
     ])
 
-    basis = _transcript_basis(config, has_verified_reviews=has_verified_reviews)
+    basis = _transcript_basis(config, has_verified_reviews, talk_rows is not None)
     now_str = utc_now_iso()
 
     with wh:
@@ -1325,19 +1364,11 @@ def _ingest_completed_session(
             """,
             (
                 skey, canonical_room_id, known_anchor, room_label, track_cat, source_instance,
-                str(resolved_db), str(workspace.resolve()), start_ts, cutoff_ts,
+                str(resolved_db), str(Path(config['workspace']).resolve()), start_ts, cutoff_ts,
                 basis, EXTRACTOR_VERSION, now_str,
             ),
         )
-        if transcript_rows:
-            wh.executemany(
-                """
-                INSERT INTO fact_transcripts (
-                    session_key, seq, start_ts, end_ts, activity_label, music_source, song_title, text
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                transcript_rows,
-            )
+        _insert_transcripts(wh, transcript_rows)
         if norm_events:
             wh.executemany(
                 """
@@ -1871,6 +1902,8 @@ def sync_warehouse(
 
         session_stats = {
             'ingested': 0,
+            'refreshed_talk_transcript': 0,
+            'refreshed_talk_rows': 0,
             'skipped_already_ingested': 0,
             'skipped_not_completed': 0,
             'skipped_incomplete': 0,
@@ -1897,6 +1930,8 @@ def sync_warehouse(
                 )
                 status = res['status']
                 session_stats[status] = session_stats.get(status, 0) + 1
+                if status == 'refreshed_talk_transcript':
+                    session_stats['refreshed_talk_rows'] += res['transcripts']
                 if status == 'ingested':
                     session_stats['ingested_transcripts'] += res['transcripts']
                     session_stats['ingested_events'] += res['events']
@@ -2158,6 +2193,10 @@ def configure_parser(commands) -> argparse.ArgumentParser:
     mode = backfill.add_mutually_exclusive_group()
     mode.add_argument('--dry-run', action='store_true', help='仅只读预演差量变更，不写任何文件（默认）')
     mode.add_argument('--execute', action='store_true', help='获取场次锁并原子写回有变化的本地看板产物')
+    backfill.add_argument('--freshness-dir', type=Path, help='私有收据目录（0700）；预演只读，执行前须创建')
+    backfill.add_argument('--checkpoint', type=Path, help='持久化轮转断点，须配合 --execute 与 --budget-seconds')
+    backfill.add_argument('--budget-seconds', type=float, help='页面回填软预算；达到后不开始下一场')
+    backfill.add_argument('--summary-only', action='store_true', help='仅输出统计，不输出场次、路径或错误内容')
 
     remote = sub.add_parser('backfill-remote-pages', help='校验并回填已发布场次的送礼身份')
     remote.add_argument('--warehouse', type=Path, required=True)
@@ -2185,6 +2224,10 @@ def main(args) -> int:
                 args.warehouse,
                 session_roots=args.session_root,
                 execute=bool(args.execute),
+                freshness_dir=args.freshness_dir,
+                checkpoint=args.checkpoint,
+                budget_seconds=args.budget_seconds,
+                summary_only=args.summary_only,
             )
         elif args.warehouse_command == 'backfill-remote-pages':
             from .warehouse_remote_backfill import backfill_remote_pages
@@ -2195,6 +2238,11 @@ def main(args) -> int:
         if args.warehouse_command == 'backfill-remote-pages' and result['failures']:
             return 1
         return 0
-    except (ValueError, TypeError, KeyError, OSError, sqlite3.Error) as error:
+    except Exception as error:
+        if getattr(args, 'summary_only', False):
+            print(json.dumps({'error': type(error).__name__}))
+            return 1
+        if not isinstance(error, (ValueError, TypeError, KeyError, OSError, sqlite3.Error)):
+            raise
         print(json.dumps({'error': f'{type(error).__name__}: {error}'}, ensure_ascii=False))
         return 1

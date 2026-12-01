@@ -31,13 +31,14 @@ def read_source(
     raw_commands: tuple[str, ...] | None = None,
     optional_raw_commands: tuple[str, ...] = (),
     item_json_kinds: tuple[str, ...] | None = None,
+    transcript_inputs_only: bool = False,
 ) -> dict:
     """读取[start, end)的记录；可选仅解码指定command/kind的大JSON载荷以加速归档聚合。"""
     with sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True) as db:
         db.execute('PRAGMA query_only=ON')
         db.execute('BEGIN')
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if 'raw_events' not in tables:
+        if transcript_inputs_only or 'raw_events' not in tables:
             raw = []
         elif raw_commands is None:
             raw = [(at, cmd, json.loads(data)) for at, cmd, data in db.execute(
@@ -65,6 +66,10 @@ def read_source(
 
         if 'timeline' not in tables:
             items = []
+        elif transcript_inputs_only:
+            items = [(kind, at, {**json.loads(data), '_record_id': ident}) for ident, kind, at, data in db.execute(
+                "SELECT id,kind,at_utc,data FROM timeline WHERE room_id=? AND at_utc>=? AND at_utc<? AND kind='danmaku' "
+                'ORDER BY id', (room_id, start, end))]
         elif item_json_kinds is None:
             items = [(kind, at, {**json.loads(data), '_record_id': ident}) for ident, kind, at, data in db.execute(
                 'SELECT id,kind,at_utc,data FROM timeline WHERE room_id=? AND at_utc>=? AND at_utc<? ORDER BY id',

@@ -15,8 +15,10 @@ import tempfile
 from functools import lru_cache
 from pathlib import Path
 
-POLICY = 'h264-segment-parameters-v2'
-HISTORY_POLICIES = {'h264-segment-parameters-v1', POLICY}
+from . import media_tracks
+
+POLICY = 'h264-segment-parameters-v3'
+HISTORY_POLICIES = {'h264-segment-parameters-v1', 'h264-segment-parameters-v2', POLICY}
 CAPTURE = re.compile(r'([a-f0-9]{8}-\d{8}T\d{6}Z-[a-f0-9]{8})-(\d{5})\.mkv')
 
 
@@ -66,13 +68,50 @@ def _make_avcc(original, pair):
 
 
 @lru_cache(maxsize=256)
-def _scan(name, size, mtime):
+def _layout_proof(name, size, mtime):
+    try:
+        return media_tracks.prove(Path(name), size, _run)
+    except media_tracks.UnprovenLayout as error:
+        # 前序文件可阻塞同一批次的多个分片；只缓存绑定 stat 的素材限制。
+        return str(error)
+
+
+@lru_cache(maxsize=256)
+def _scan(name, size, mtime, allow_empty_tracks):
     """只缓存绑定stat的码流摘要，不把容器旧参数当成新参数插入。"""
     path = Path(name)
+    patches = media_tracks.aac_header_patch(path, size) if allow_empty_tracks else None
+    if patches:
+        try:
+            with tempfile.TemporaryDirectory(prefix='archive-aac-proof-') as name:
+                corrected = Path(name) / 'single-pair.mkv'
+                proof = media_tracks.aac_header_copy(path, corrected, patches, _run)
+                header, units, _ = _scan_media(corrected, False)
+                layout = {**proof, 'aac_patches': patches, 'leading_parameters': _leading_parameters(corrected, header)}
+        except media_tracks.UnprovenLayout as error:
+            # 前序片可能有多个依赖者；缓存绑定 stat 的确定性拒绝。
+            layout = {'layout_error': str(error)}
+            header, units = None, ()
+    else:
+        header, units, layout = _scan_media(path, allow_empty_tracks, size=size, mtime=mtime)
+    if _stat(path) != {'size': size, 'mtime_ns': mtime}:
+        raise CodecParametersError('扫描期间原片发生变化')
+    return header, units, layout
+
+
+def _scan_media(path, allow_empty_tracks, *, size=None, mtime=None):
+    name = str(path)
     result = _run(['ffprobe', '-v', 'fatal', '-show_streams', '-show_data', '-of', 'json', name])
-    videos = [s for s in json.loads(result.stdout)['streams'] if s['codec_type'] == 'video']
-    if len(videos) != 1 or videos[0].get('codec_name') != 'h264':
-        raise CodecParametersError('录制分片不是单路H264视频')
+    streams = json.loads(result.stdout)['streams']
+    videos = [s for s in streams if s['codec_type'] == 'video']
+    layout = None
+    if (allow_empty_tracks and len(videos) == 2 and len(streams) == 4
+            and [s.get('codec_name') for s in streams] == ['h264', 'aac', 'h264', 'aac']):
+        layout = _layout_proof(name, size, mtime)
+        if isinstance(layout, str):
+            raise CodecParametersError(layout, reason='unsupported_video_layout')
+    elif len(videos) != 1 or videos[0].get('codec_name') != 'h264':
+        raise CodecParametersError('录制分片不是单路H264视频', reason='unsupported_video_layout')
     dump = videos[0]['extradata']
     header = bytes.fromhex(''.join(line.split(': ', 1)[1].split('  ', 1)[0].replace(' ', '')
                                   for line in dump.strip().splitlines()))
@@ -86,15 +125,20 @@ def _scan(name, size, mtime):
         raise CodecParametersError('不支持此FFmpeg的参数输出格式')
     if any(unit[0] & 31 not in (7, 8) for unit in units):
         raise CodecParametersError('参数NAL解析失败')
-    if _stat(path) != {'size': size, 'mtime_ns': mtime}:
-        raise CodecParametersError('扫描期间原片发生变化')
-    return header, units
+    return header, units, layout
 
 
 def _scan_file(path):
-    stat = _stat(path)
-    header, units = _scan(str(path), stat['size'], stat['mtime_ns'])
+    header, units, stat, _ = _scan_details(path)
     return header, units, stat
+
+
+def _scan_details(path, *, allow_empty_tracks=False):
+    stat = _stat(path)
+    header, units, layout = _scan(str(path), stat['size'], stat['mtime_ns'], allow_empty_tracks)
+    if layout and 'layout_error' in layout:
+        raise CodecParametersError(layout['layout_error'], reason='unsupported_video_layout')
+    return header, units, stat, layout
 
 
 def _decode(path, *, short=False):
@@ -160,18 +204,29 @@ def _leading_parameters(source, header):
     return None
 
 
-def _history(source, match, limit=512):
+def _history(source, match, limit=512, *, allow_empty_tracks=False):
     found, dependencies = {}, []
     number = int(match[2])
     for n in range(number - 1, max(-1, number - limit - 1), -1):
         previous = source.with_name(f'{match[1]}-{n:05}.mkv')
         if previous.is_file():
-            header, units, stat = _scan_file(previous)
+            try:
+                header, units, stat, layout = _scan_details(previous, allow_empty_tracks=allow_empty_tracks)
+            except CodecParametersError as error:
+                if error.reason != 'unsupported_video_layout':
+                    raise
+                raise CodecParametersError(f'前序分片轨道未获验证：{previous.name}：{error}',
+                                           reason='unsupported_history_video_layout') from error
             dependencies.append({'source': str(previous), 'stat': stat})
+            if layout:
+                dependencies[-1][_layout_key(layout)] = _layout_evidence(layout)
             for unit in reversed(units):
                 found.setdefault(unit[0] & 31, unit)
             if n == 0 and not (7 in found and 8 in found):
                 # The first capture header is the only non-in-band anchor.
+                if layout and 'aac_patches' in layout:
+                    raise CodecParametersError('起始分片的修复头不能作为唯一参数锚点',
+                                               reason='unsupported_history_video_layout')
                 if not _decode(previous, short=True):
                     raise CodecParametersError('起始分片不能解码，不能猜测参数')
                 _, pair, _ = _avcc(header)
@@ -198,21 +253,35 @@ def _history(source, match, limit=512):
     raise CodecParametersError('有界历史内找不到完整参数，保留原片', reason='missing_parameter_history')
 
 
-def inspect_video(source):
+def _layout_evidence(layout):
+    return {key: layout[key] for key in ('kind', 'packet_counts', 'packet_sha256', 'physical_payload_sha256')
+            if key in layout}
+
+
+def _layout_key(layout):
+    return 'aac_header_recovery' if 'aac_patches' in layout else 'empty_tracks'
+
+
+def inspect_video(source, *, allow_empty_tracks=False):
     """只读：不建目录、不写缓存；压缩数据扫描，不做全片解码。"""
+    return _inspect_video(source, allow_empty_tracks=allow_empty_tracks)[0]
+
+
+def _inspect_video(source, *, allow_empty_tracks=False):
     source = Path(source).resolve(strict=True)
     match = CAPTURE.fullmatch(source.name)
     if not match:
-        return {'policy': POLICY, 'status': 'unmanaged', 'source': str(source)}
-    header, units, stat = _scan_file(source)
+        return {'policy': POLICY, 'status': 'unmanaged', 'source': str(source)}, None
+    header, units, stat, layout = _scan_details(source, allow_empty_tracks=allow_empty_tracks)
     _, initial, _ = _avcc(header)
     dependencies = []
     # Decode success is NOT proof of a correct SPS (a smaller old height can
     # silently crop the decoded picture). Always establish the capture epoch.
     if int(match[2]) > 0:
-        leading = _leading_parameters(source, header)
+        leading = (layout['leading_parameters'] if layout and 'aac_patches' in layout
+                   else _leading_parameters(source, header))
         if leading is None:
-            initial, dependencies = _history(source, match)
+            initial, dependencies = _history(source, match, allow_empty_tracks=allow_empty_tracks)
         else:
             initial = leading
     active = initial
@@ -225,10 +294,13 @@ def inspect_video(source):
               'repairable' if initial != _avcc(header)[1] else 'unchanged')
     if _stat(source) != stat:
         raise CodecParametersError('检查期间原片发生变化')
-    return {'policy': POLICY, 'status': status, 'source': str(source), 'source_stat': stat,
-            'initial_avcc': _make_avcc(header, initial).hex(),
-            'final_avcc': _make_avcc(header, active).hex(), 'header_avcc': header.hex(),
-            'dependencies': dependencies}
+    report = {'policy': POLICY, 'status': status, 'source': str(source), 'source_stat': stat,
+              'initial_avcc': _make_avcc(header, initial).hex(),
+              'final_avcc': _make_avcc(header, active).hex(), 'header_avcc': header.hex(),
+              'dependencies': dependencies}
+    if layout:
+        report[_layout_key(layout)] = _layout_evidence(layout)
+    return report, layout
 
 
 def _copy_with_header(source, target, report):
@@ -285,27 +357,55 @@ def _select_candidate(source, temporary, report):
     return source, report
 
 
-def prepare_copy(source, output):
+def _prepare_candidate(source, directory, report, layout, *, verify_packets=True):
+    selected = source
+    try:
+        if layout:
+            selected = directory / 'single-pair.mkv'
+            if 'aac_patches' in layout:
+                proof = media_tracks.aac_header_copy(source, selected, layout['aac_patches'], _run)
+                if _layout_evidence(proof) != _layout_evidence(layout):
+                    raise media_tracks.UnprovenLayout('AAC 头修复的包证明发生变化')
+            else:
+                media_tracks.copy(source, selected, layout, _run)
+        if _header_repair(report):
+            candidate, report = _select_candidate(selected, directory / 'candidate.mkv', report)
+            if candidate != selected:
+                if layout:
+                    media_tracks.verify(candidate, layout, _run)
+                elif verify_packets and _packets(source) != _packets(candidate):
+                    raise CodecParametersError('恢复副本的原码时间戳校验失败', reason='packet_mismatch')
+            selected = candidate
+        return selected, report
+    except media_tracks.UnprovenLayout as error:
+        raise CodecParametersError(str(error), reason='unsupported_video_layout') from error
+
+
+def _header_repair(report):
+    return (report['status'] in ('repairable', 'mixed_parameters')
+            and report['header_avcc'] != report['initial_avcc'])
+
+
+def prepare_copy(source, output, *, allow_empty_tracks=False):
     """Explicit private copy for offline callers; never writes a source cache."""
     source, output = Path(source).resolve(strict=True), Path(output).resolve()
     if output.is_relative_to(source.parent):
         raise ValueError('准备副本必须位于原片目录之外')
-    report = inspect_video(source)
+    report, layout = _inspect_video(source, allow_empty_tracks=allow_empty_tracks)
     if output.exists():
         raise FileExistsError(output)
     owned = False
     try:
         with tempfile.TemporaryDirectory(prefix='.parameters-', dir=output.parent) as name:
-            selected = source
-            if report['status'] in ('repairable', 'mixed_parameters') and report['header_avcc'] != report['initial_avcc']:
+            if layout or _header_repair(report):
                 _check_inputs(report)
-                selected, report = _select_candidate(source, Path(name) / 'candidate.mkv', report)
+            selected, report = _prepare_candidate(source, Path(name), report, layout, verify_packets=False)
             with selected.open('rb') as src, output.open('xb') as dst:
                 owned = True
                 shutil.copyfileobj(src, dst, 1024 * 1024)
         if report['status'] != 'unmanaged':
             _check_inputs(report)
-        if _packets(source) != _packets(output):
+        if not layout and _packets(source) != _packets(output):
             raise CodecParametersError('准备副本的媒体包或时间戳不符', reason='packet_mismatch')
         return report
     except BaseException:
@@ -389,25 +489,32 @@ def _patch_header(head, old, initial):
     return bytes(patched)
 
 
-def prepare_video(source, *, expected_sha=None, allow_mixed=False):
+def prepare_video(source, *, expected_sha=None, allow_mixed=False, allow_empty_tracks=False, scratch_dir=None):
     """返回(可解码路径, 参数报告)。只创建私有副本，正常来源不复制。"""
     source = Path(source).resolve(strict=True)
-    report = inspect_video(source)
+    report, layout = _inspect_video(source, allow_empty_tracks=allow_empty_tracks)
     if expected_sha is not None and _sha(source) != expected_sha:
         raise CodecParametersError('源片指纹不符')
     if report['status'] == 'mixed_parameters' and not allow_mixed:
         raise CodecParametersError('分片内部编码参数变化，须按参数边界拆分；保留原片')
-    if (report['status'] not in ('repairable', 'mixed_parameters')
-            or report['header_avcc'] == report['initial_avcc']):
+    if not (layout or _header_repair(report)):
         return source, report
     _check_inputs(report)
-    source_sha = _sha(source)
-    initial = bytes.fromhex(report['initial_avcc'])
-    if shutil.disk_usage(source.parent).free < 2 * source.stat().st_size + 64 * 1024**2:
+    root = Path(scratch_dir).resolve(strict=True) if scratch_dir is not None else source.parent / '.codec-media'
+    if scratch_dir is not None and root.is_relative_to(source.parent):
+        raise ValueError('恢复暂存目录必须位于原片目录之外')
+    copies = 3 if layout and _header_repair(report) else 2
+    if shutil.disk_usage(root if scratch_dir is not None else source.parent).free < copies * source.stat().st_size + 64 * 1024**2:
         raise CodecParametersError('空间不足以同时保留原片与恢复临时副本')
-    key = hashlib.sha256((POLICY + source_sha + initial.hex()
+    if scratch_dir is not None:
+        selected, report = _prepare_candidate(source, root, report, layout)
+        _check_inputs(report)
+        if report['status'] == 'mixed_parameters' and not allow_mixed:
+            raise CodecParametersError('分片内部编码参数变化，保留原片')
+        return selected, report
+    source_sha = expected_sha or _sha(source)
+    key = hashlib.sha256((POLICY + source_sha + report['initial_avcc']
                           + (':mixed' if report['status'] == 'mixed_parameters' else '')).encode()).hexdigest()
-    root = source.parent / '.codec-media'
     root.mkdir(exist_ok=True)
     target, receipt = root / f'{key}.mkv', root / f'{key}.json'
     with (root / f'{key}.lock').open('a') as lock:
@@ -423,30 +530,20 @@ def prepare_video(source, *, expected_sha=None, allow_mixed=False):
             raise CodecParametersError('恢复缓存校验失败，不覆盖已有文件')
         if target.exists() or receipt.exists():
             raise CodecParametersError('存在未验收恢复副本，不覆盖')
-        name = tempfile.mkdtemp(prefix='.partial-', dir=root)
-        temporary = Path(name) / 'candidate.mkv'
-        try:
-            selected, report = _select_candidate(source, temporary, report)
+        with tempfile.TemporaryDirectory(prefix='.partial-', dir=root) as name:
+            selected, report = _prepare_candidate(source, Path(name), report, layout)
             if report['status'] == 'mixed_parameters' and not allow_mixed:
                 raise CodecParametersError('分片内部编码参数变化，保留原片')
-            if selected == source:
-                _check_inputs(report)
-                if _sha(source) != source_sha:
-                    raise CodecParametersError('恢复期间原片发生变化')
-                return source, report
-            if _packets(source) != _packets(selected):
-                raise CodecParametersError('恢复副本的原码时间戳校验失败', reason='packet_mismatch')
             _check_inputs(report)
             if _sha(source) != source_sha:
                 raise CodecParametersError('恢复期间原片发生变化')
+            if selected == source:
+                return source, report
             os.link(selected, target)
             saved = {**report, 'source_sha256': source_sha, 'output_sha256': _sha(target),
                      'output': str(target), 'verified': True}
             with receipt.open('x') as stream:
                 json.dump(saved, stream, ensure_ascii=False)
-        finally:
-            temporary.unlink(missing_ok=True)
-            Path(name).rmdir()
     return target, report
 
 
