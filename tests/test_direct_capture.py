@@ -1132,8 +1132,6 @@ async def test_direct_capture_keeps_peer_alive_after_lane_refusal(tmp_path, monk
 
 @pytest.mark.asyncio
 async def test_direct_refusal_survives_mode_changes_and_live_resume_is_explicit(tmp_path):
-    from bilibili_live_monitor.platform import Platform
-
     store = Store(tmp_path / 'monitor.sqlite3')
     monitor = Monitor(Settings(data_dir=tmp_path, capture_backend='direct', direct_handshake_interval=0), store)
     rid, url = '123456', 'https://live.bilibili.com/123456'
@@ -1169,6 +1167,24 @@ async def test_direct_refusal_survives_mode_changes_and_live_resume_is_explicit(
     finally:
         await monitor.close()
         store.close()
+
+
+def test_direct_resume_conflict_http(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from bilibili_live_monitor.platform import ResumeConflict
+
+    def resume(_, room):
+        if room == '123456':
+            raise ResumeConflict('请先停用房间')
+        raise KeyError(room)
+
+    monkeypatch.setattr(Platform, 'resume_candidate', resume)
+    with TestClient(create_app(Settings(data_dir=tmp_path, capture_backend='direct'))) as client:
+        response = client.post('/api/platform/candidates/123456/resume')
+        assert response.status_code == 409
+        assert response.json()['detail'] == '请先停用房间'
+        assert client.post('/api/platform/candidates/654321/resume').status_code == 404
 
 
 @pytest.mark.asyncio

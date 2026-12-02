@@ -67,6 +67,10 @@ def refused(error):
         f'HTTP {code}' in error for code in (403, 412, 429))
 
 
+class ResumeConflict(ValueError):
+    pass
+
+
 class Platform:
     def __init__(self, monitor):
         self.monitor, self.store, self.settings = monitor, monitor.store, monitor.settings
@@ -214,7 +218,7 @@ class Platform:
         if any(room['room_id'] in ids and room['room_id'] in self.monitor.tasks
                and any(lane['state'] == 'terminal' for lane in room.get('direct_lanes', {}).values())
                for room in rooms):
-            raise ValueError('该房间仍有采集链路在运行；请先停用房间，再恢复已停止的链路')
+            raise ResumeConflict('该房间仍有采集链路在运行；请先停用房间，再恢复已停止的链路')
         for candidate in matches:
             candidate.update(blocked=False, selected=False, attempts=0, next_attempt=0,
                              last_error=None, watch_state='unknown', live_status=None,
