@@ -67,6 +67,10 @@ def refused(error):
         f'HTTP {code}' in error for code in (403, 412, 429))
 
 
+class ResumeConflict(ValueError):
+    pass
+
+
 class Platform:
     def __init__(self, monitor):
         self.monitor, self.store, self.settings = monitor, monitor.store, monitor.settings
@@ -210,15 +214,21 @@ class Platform:
         matches = self.matching_candidates(url)
         ids = {identity for c in matches for identity in (c.get('room_id'), c['url'].rsplit('/', 1)[-1])}
         ids.update(room['room_id'] for c in matches if (room := self.retry_room(c)) is not None)
+        rooms = self.store.rooms()
+        if any(room['room_id'] in ids and room['room_id'] in self.monitor.tasks
+               and any(lane['state'] == 'terminal' for lane in room.get('direct_lanes', {}).values())
+               for room in rooms):
+            raise ResumeConflict('该房间仍有采集链路在运行；请先停用房间，再恢复已停止的链路')
         for candidate in matches:
             candidate.update(blocked=False, selected=False, attempts=0, next_attempt=0,
                              last_error=None, watch_state='unknown', live_status=None,
                              offline_checks=0, guard_refused=None, blocked_alias=False,
                              next_guard_check=0)
-        for room in self.store.rooms():
+        for room in rooms:
             if room['room_id'] in ids and room['room_id'] not in self.monitor.tasks:
                 room['error'] = None
                 room.update(reconnect_attempts=0, next_retry_utc=None)
+                room.pop('direct_lanes', None)
                 self.store.room(room)
         self.status_refused = None
         self.status_refused_attempts = 0
@@ -541,6 +551,9 @@ class Platform:
                 if current:
                     stopped = next(r for r in self.store.rooms() if r['room_id'] == rid)
                     stopped.update(reconnect_attempts=0, next_retry_utc=None)
+                    if 'direct_lanes' in stopped:
+                        stopped['direct_lanes'] = {k: v for k, v in stopped['direct_lanes'].items()
+                                                   if (v['error'] or '').startswith('recording_refused:')}
                     self.store.room(stopped)
                 self.active.pop(url)
                 candidate.update(selected=False, attempts=0, next_attempt=0, watch_state='waiting')

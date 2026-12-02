@@ -1067,6 +1067,180 @@ async def test_monitor_capture_direct_reconnects_then_halts_on_refusal(tmp_path)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('broken', ['media', 'messages'])
+async def test_direct_capture_keeps_peer_alive_after_lane_refusal(tmp_path, monkeypatch, broken):
+    store = Store(tmp_path / 'monitor.sqlite3')
+    monitor = Monitor(Settings(data_dir=tmp_path, capture_backend='direct', direct_handshake_interval=0), store)
+    healthy_started = asyncio.Event()
+    refused = asyncio.Event()
+    stopped = asyncio.Event()
+
+    class Recorder:
+        progress_seconds = 1
+
+        def __init__(self, *_):
+            pass
+
+        async def start(self, _):
+            healthy_started.set()
+
+        async def check(self):
+            pass
+
+        def snapshot(self):
+            return {'recording_status': 'recording'}
+
+        async def close(self):
+            stopped.set()
+
+    async def reject(*_, **__):
+        await healthy_started.wait()
+        refused.set()
+        raise RuntimeError('recording_refused: synthetic-secret-marker')
+
+    async def live_ws(_, callback, **__):
+        callback({'kind': 'transport', 'state': 'connected', 'frame_received': True})
+        healthy_started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr('bilibili_live_monitor.monitor.Recording', Recorder)
+    monitor.direct.fetch_danmu_info = reject if broken == 'messages' else AsyncMock(return_value=None)
+    monitor.direct.fetch_stream_url = reject if broken == 'media' else AsyncMock(return_value='https://example.test')
+    monitor.direct.stream_danmaku = live_ws
+    rid = '123456'
+    room = {'room_id': rid, 'real_room_id': rid, 'record_mode': 'audio'}
+    monitor.generations[rid] = 'example'
+    task = asyncio.create_task(monitor.capture_direct(room, 'example'))
+    monitor.tasks[rid] = task
+    try:
+        await asyncio.wait_for(refused.wait(), 2)
+        saved = store.rooms()[0]
+        assert saved['status'] == 'capturing' and saved['error'] is None
+        assert saved['direct_lanes'][broken]['state'] == 'terminal'
+        assert 'synthetic-secret-marker' not in str(saved)
+        assert not task.done() and not stopped.is_set()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await monitor.close()
+        store.close()
+    assert stopped.is_set()
+
+
+@pytest.mark.asyncio
+async def test_direct_refusal_survives_mode_changes_and_live_resume_is_explicit(tmp_path):
+    store = Store(tmp_path / 'monitor.sqlite3')
+    monitor = Monitor(Settings(data_dir=tmp_path, capture_backend='direct', direct_handshake_interval=0), store)
+    rid, url = '123456', 'https://live.bilibili.com/123456'
+    store.room({'room_id': rid, 'url': url, 'status': 'stopped', 'record_mode': 'audio',
+                'direct_lanes': {'media': {'state': 'terminal', 'attempts': 1,
+                                           'error': 'recording_refused: stream_url', 'retry_at': None}}})
+    monitor.direct.resolve_room = AsyncMock(return_value={'live_status': 1, 'capture_room_id': rid,
+                                                         'url': url, 'real_room_id': rid, 'title': '', 'cover_url': ''})
+    monitor.direct.fetch_stream_url = AsyncMock()
+    monitor.direct.fetch_danmu_info = AsyncMock()
+    running = asyncio.Event()
+
+    async def live_ws(_, callback, **__):
+        callback({'kind': 'transport', 'state': 'connected', 'frame_received': True})
+        running.set()
+        await asyncio.Future()
+
+    monitor.direct.stream_danmaku = live_ws
+    platform = Platform(monitor)
+    platform.candidates[url] = {'url': url, 'room_id': rid}
+    try:
+        for mode in ('none', 'audio'):
+            running.clear()
+            await monitor.add(rid, 5, record_mode=mode)
+            await asyncio.wait_for(running.wait(), 2)
+            assert store.rooms()[0]['direct_lanes']['media']['state'] == 'terminal'
+            with pytest.raises(ValueError, match='先停用'):
+                platform.resume_candidate(url)
+            await monitor.stop(rid)
+        monitor.direct.fetch_stream_url.assert_not_awaited()
+        assert platform.resume_candidate(url)['accepted']
+        assert not store.rooms()[0].get('direct_lanes')
+    finally:
+        await monitor.close()
+        store.close()
+
+
+def test_direct_resume_conflict_http(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from bilibili_live_monitor.platform import ResumeConflict
+
+    def resume(_, room):
+        if room == '123456':
+            raise ResumeConflict('请先停用房间')
+        raise KeyError(room)
+
+    monkeypatch.setattr(Platform, 'resume_candidate', resume)
+    with TestClient(create_app(Settings(data_dir=tmp_path, capture_backend='direct'))) as client:
+        response = client.post('/api/platform/candidates/123456/resume')
+        assert response.status_code == 409
+        assert response.json()['detail'] == '请先停用房间'
+        assert client.post('/api/platform/candidates/654321/resume').status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_direct_stop_drains_recorder_close_during_retry(tmp_path, monkeypatch):
+    store = Store(tmp_path / 'monitor.sqlite3')
+    monitor = Monitor(Settings(data_dir=tmp_path, capture_backend='direct', direct_handshake_interval=0), store)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    closed = asyncio.Event()
+
+    class Recorder:
+        def __init__(self, *_):
+            pass
+
+        async def start(self, _):
+            pass
+
+        async def check(self):
+            raise RuntimeError('recording_stream_ended')
+
+        def snapshot(self):
+            return {}
+
+        async def close(self):
+            entered.set()
+            await release.wait()
+            closed.set()
+
+    monkeypatch.setattr('bilibili_live_monitor.monitor.Recording', Recorder)
+    monitor.direct.fetch_stream_url = AsyncMock(return_value='https://example.test')
+    monitor.direct.fetch_danmu_info = AsyncMock()
+
+    async def live_ws(*_, **__):
+        await asyncio.Future()
+
+    monitor.direct.stream_danmaku = live_ws
+    rid = '123456'
+    monitor.generations[rid] = 'example'
+    monitor.tasks[rid] = asyncio.create_task(monitor.capture_direct(
+        {'room_id': rid, 'record_mode': 'audio'}, 'example'))
+    await asyncio.wait_for(entered.wait(), 2)
+    stop = asyncio.create_task(monitor.stop(rid))
+    try:
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(asyncio.shield(stop), .03)
+        assert rid in monitor.tasks and not closed.is_set()
+    finally:
+        release.set()
+        result = await asyncio.wait_for(stop, 2)
+        await monitor.close()
+        store.close()
+    assert closed.is_set()
+    assert {lane['state'] for lane in result['direct_lanes'].values()} == {'stopped'}
+
+
+@pytest.mark.asyncio
 async def test_fetch_stream_url_qn_negotiation_and_monitor_mode_routing(tmp_path):
     calls: list[tuple[str, dict[str, str]]] = []
     live_status = 1

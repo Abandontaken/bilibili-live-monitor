@@ -16,7 +16,7 @@ from .browser import room_url
 from .config import load_settings
 from .models import CandidateResponse, HealthResponse, RoomResponse, StateResponse
 from .monitor import Monitor
-from .platform import Candidate, Decision, Platform, Policy, Unpark
+from .platform import Candidate, Decision, Platform, Policy, ResumeConflict, Unpark
 from .room_config import validate_rooms
 from .store import Store
 
@@ -259,6 +259,8 @@ def create_app(settings=None):
     async def resume_candidate(room_id: str):
         try:
             return app.state.platform.resume_candidate(room_id)
+        except ResumeConflict as error:
+            raise HTTPException(409, str(error)) from error
         except (KeyError, ValueError) as error:
             raise HTTPException(404, '平台候选不存在') from error
 
