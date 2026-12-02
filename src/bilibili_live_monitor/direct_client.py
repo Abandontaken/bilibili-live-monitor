@@ -778,6 +778,7 @@ class DirectClient:
             except Exception as exc:
                 last_conn_error = exc
                 if 'recording_refused' in str(exc):
+                    exc.capture_stage = 'websocket_connect'
                     raise
                 continue
         if ws is None:

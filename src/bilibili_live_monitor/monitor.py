@@ -322,6 +322,8 @@ class Monitor:
                     'reconnect_attempts': max(previous.get('reconnect_attempts', 0), retry_attempts),
                     'next_retry_utc': previous.get('next_retry_utc'),
                 }
+                if previous.get('direct_lanes'):
+                    room['direct_lanes'] = previous['direct_lanes']
                 if previous.get('recording_session'):
                     room['recording_session'] = previous['recording_session']
                 self.store.room(room)
@@ -347,8 +349,12 @@ class Monitor:
         initial_delay = remaining_delay(room.get('next_retry_utc')) or 0
         retry_count = room.get('reconnect_attempts', 0)
         previous = room.get('direct_lanes') or {}
-        states = {lane: dict(state='starting', attempts=previous.get(lane, {}).get('attempts', retry_count),
-                             error=None, retry_at=None) for lane in lanes}
+        states = {}
+        for lane in lanes:
+            old = previous.get(lane)
+            states[lane] = (dict(old, state='terminal' if old['state'] == 'terminal' else 'starting') if old
+                            else dict(state='starting', attempts=retry_count if not previous else 0,
+                                      error=None, retry_at=room.get('next_retry_utc') if not previous else None))
 
         def publish():
             active = [s for s in states.values() if s['state'] == 'active']
@@ -366,7 +372,9 @@ class Monitor:
 
         async def run_lane(lane):
             state = states[lane]
-            delay = initial_delay
+            if state['state'] == 'terminal':
+                return
+            delay = (remaining_delay(state['retry_at']) or 0) if previous else initial_delay
             while self.generations.get(room_id) == generation:
                 if delay:
                     await asyncio.sleep(delay)
@@ -427,7 +435,9 @@ class Monitor:
                     state['attempts'] += 1
                     refused = 'recording_refused' in str(error)
                     terminal = refused or state['attempts'] >= self.settings.max_reconnects
-                    reason = f'{type(error).__name__}: {error}'
+                    reason = f'{stage}: {type(error).__name__}'
+                    if refused:
+                        reason = f'recording_refused: {reason}'
                     if terminal and not refused:
                         reason = f'retry_exhausted: 连续失败{state["attempts"]}次；{reason}'
                     delay = min(self.settings.retry_max_delay, random.uniform(1, 1.2) * backoff_delay(
@@ -443,8 +453,12 @@ class Monitor:
                         return
                 finally:
                     if recorder is not None:
+                        cleanup = asyncio.create_task(recorder.close())
                         try:
-                            await recorder.close()
+                            await asyncio.shield(cleanup)
+                        except asyncio.CancelledError:
+                            await asyncio.gather(cleanup, return_exceptions=True)
+                            raise
                         except Exception as error:
                             self.store.event('direct_capture_failure', {'room_id': room_id, 'lane': lane,
                                              'stage': 'recording_close', 'error_type': type(error).__name__,
@@ -455,13 +469,18 @@ class Monitor:
 
         workers = [asyncio.create_task(run_lane(lane)) for lane in lanes]
         try:
-            await asyncio.gather(*workers)
+            publish()
+            done, _ = await asyncio.wait(workers, return_when=asyncio.FIRST_EXCEPTION)
+            for worker in done:
+                worker.result()
         except RoomNotLive as error:
             for worker in workers:
                 worker.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
             room.update(status='stopped', error=None, reconnect_attempts=0, next_retry_utc=None,
-                        capture_live_status=error.live_status, recording_status='stopped', direct_lanes={})
+                        capture_live_status=error.live_status, recording_status='stopped',
+                        direct_lanes={k: v for k, v in states.items()
+                                      if (v['error'] or '').startswith('recording_refused:')})
             self.store.room(room)
         finally:
             for worker in workers:
@@ -959,6 +978,9 @@ class Monitor:
         if room is None:
             raise KeyError(room_id)
         room['status'] = 'stopped'
+        for lane in room.get('direct_lanes', {}).values():
+            if lane['state'] != 'terminal':
+                lane['state'] = 'stopped'
         self.store.room(room)
         return room
 

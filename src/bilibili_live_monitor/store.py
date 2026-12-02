@@ -49,8 +49,12 @@ class Store:
                         (utc_now(), utc_now(), utc_now()))
         self.db.commit()
         for room in self.rooms():
-            if room['status'] != 'stopped':
+            live_lanes = [lane for lane in room.get('direct_lanes', {}).values()
+                          if lane['state'] not in ('stopped', 'terminal')]
+            if room['status'] != 'stopped' or live_lanes:
                 room['status'] = 'stopped'
+                for lane in live_lanes:
+                    lane['state'] = 'stopped'
                 self.room(room)
         pending = self.db.execute(
             "SELECT data FROM segments WHERE json_extract(data,'$.status') IN ('queued','transcribing')"

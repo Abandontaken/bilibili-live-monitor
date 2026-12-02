@@ -219,6 +219,7 @@ class Platform:
             if room['room_id'] in ids and room['room_id'] not in self.monitor.tasks:
                 room['error'] = None
                 room.update(reconnect_attempts=0, next_retry_utc=None)
+                room.pop('direct_lanes', None)
                 self.store.room(room)
         self.status_refused = None
         self.status_refused_attempts = 0
@@ -541,6 +542,9 @@ class Platform:
                 if current:
                     stopped = next(r for r in self.store.rooms() if r['room_id'] == rid)
                     stopped.update(reconnect_attempts=0, next_retry_utc=None)
+                    if 'direct_lanes' in stopped:
+                        stopped['direct_lanes'] = {k: v for k, v in stopped['direct_lanes'].items()
+                                                   if (v['error'] or '').startswith('recording_refused:')}
                     self.store.room(stopped)
                 self.active.pop(url)
                 candidate.update(selected=False, attempts=0, next_attempt=0, watch_state='waiting')

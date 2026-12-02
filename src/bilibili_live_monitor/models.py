@@ -41,7 +41,15 @@ class LikeSummary(BaseModel):
     identified_users: int = Field(default=0, ge=0, description='个人点赞通知中可识别的不同UID数')
 
 
+class DirectLane(BaseModel):
+    state: Literal['starting', 'active', 'retrying', 'terminal', 'stopped']
+    attempts: int = Field(ge=0)
+    error: str | None = None
+    retry_at: str | None = None
+
+
 class RoomResponse(BaseModel):
+    direct_lanes: dict[str, DirectLane] | None = None
     capture_health: dict | None = Field(default=None, description='当前房间采集任务累计及滚动一小时恢复/有效音频/缺口指标，重启任务重新计数')
     audio_error: str | None = None
     like_summary: LikeSummary | None = None
