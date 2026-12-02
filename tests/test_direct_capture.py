@@ -1067,6 +1067,69 @@ async def test_monitor_capture_direct_reconnects_then_halts_on_refusal(tmp_path)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('broken', ['media', 'messages'])
+async def test_direct_capture_keeps_peer_alive_after_lane_refusal(tmp_path, monkeypatch, broken):
+    store = Store(tmp_path / 'monitor.sqlite3')
+    monitor = Monitor(Settings(data_dir=tmp_path, capture_backend='direct', direct_handshake_interval=0), store)
+    healthy_started = asyncio.Event()
+    refused = asyncio.Event()
+    stopped = asyncio.Event()
+
+    class Recorder:
+        progress_seconds = 1
+
+        def __init__(self, *_):
+            pass
+
+        async def start(self, _):
+            healthy_started.set()
+
+        async def check(self):
+            pass
+
+        def snapshot(self):
+            return {'recording_status': 'recording'}
+
+        async def close(self):
+            stopped.set()
+
+    async def reject(*_, **__):
+        await healthy_started.wait()
+        refused.set()
+        raise RuntimeError('recording_refused: test')
+
+    async def live_ws(_, callback, **__):
+        callback({'kind': 'transport', 'state': 'connected', 'frame_received': True})
+        healthy_started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr('bilibili_live_monitor.monitor.Recording', Recorder)
+    monitor.direct.fetch_danmu_info = reject if broken == 'messages' else AsyncMock(return_value=None)
+    monitor.direct.fetch_stream_url = reject if broken == 'media' else AsyncMock(return_value='https://example.test')
+    monitor.direct.stream_danmaku = live_ws
+    rid = '123456'
+    room = {'room_id': rid, 'real_room_id': rid, 'record_mode': 'audio'}
+    monitor.generations[rid] = 'example'
+    task = asyncio.create_task(monitor.capture_direct(room, 'example'))
+    monitor.tasks[rid] = task
+    try:
+        await asyncio.wait_for(refused.wait(), 2)
+        saved = store.rooms()[0]
+        assert saved['status'] == 'capturing' and saved['error'] is None
+        assert saved['direct_lanes'][broken]['state'] == 'terminal'
+        assert not task.done() and not stopped.is_set()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await monitor.close()
+        store.close()
+    assert stopped.is_set()
+
+
+@pytest.mark.asyncio
 async def test_fetch_stream_url_qn_negotiation_and_monitor_mode_routing(tmp_path):
     calls: list[tuple[str, dict[str, str]]] = []
     live_status = 1

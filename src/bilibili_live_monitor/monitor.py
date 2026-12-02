@@ -282,7 +282,13 @@ class Monitor:
                           r['room_id'] == url.rsplit('/', 1)[-1]), {})
             if delay := remaining_delay(saved.get('next_retry_utc')):
                 await asyncio.sleep(delay)
-            meta = await self.direct.resolve_room(url)
+            try:
+                meta = await self.direct.resolve_room(url)
+            except Exception as error:
+                self.store.event('direct_capture_failure', {'room_id': url.rsplit('/', 1)[-1],
+                                 'lane': 'startup', 'stage': 'room_resolution',
+                                 'error_type': type(error).__name__, 'at_utc': iso_ms(time.time() * 1000)})
+                raise
             if meta['live_status'] in (0, 2):
                 raise RoomNotLive(meta['live_status'])
             room_id = meta['capture_room_id']
@@ -337,103 +343,131 @@ class Monitor:
     async def capture_direct(self, room, generation):
         room_id = room['room_id']
         real_room_id = int(room.get('real_room_id') or room_id)
-        self.failures[room_id] = room.get('reconnect_attempts', 0)
+        lanes = ['messages'] if room.get('record_mode', 'none') == 'none' else ['media', 'messages']
+        initial_delay = remaining_delay(room.get('next_retry_utc')) or 0
+        retry_count = room.get('reconnect_attempts', 0)
+        previous = room.get('direct_lanes') or {}
+        states = {lane: dict(state='starting', attempts=previous.get(lane, {}).get('attempts', retry_count),
+                             error=None, retry_at=None) for lane in lanes}
 
-        def on_danmaku(message):
-            if self.generations.get(room_id) == generation:
-                self.store.live_message(room_id, {**message, 'session_id': generation})
+        def publish():
+            active = [s for s in states.values() if s['state'] == 'active']
+            pending = [s for s in states.values() if s['state'] == 'starting']
+            ended = all(s['state'] == 'terminal' for s in states.values())
+            failed = max((s for s in states.values() if ended or s['state'] != 'terminal'),
+                         key=lambda s: s['attempts'])
+            retries = [s['retry_at'] for s in states.values() if s['retry_at']]
+            room.update(direct_lanes={k: dict(v) for k, v in states.items()},
+                        status='capturing' if active or pending else ('error' if ended else 'reconnecting'),
+                        error=None if active or pending else failed['error'],
+                        reconnect_attempts=min(s['attempts'] for s in active) if active else failed['attempts'],
+                        next_retry_utc=None if active or pending or ended else min(retries, default=None))
+            self.store.room(room)
 
-        try:
-            if delay := remaining_delay(room.get('next_retry_utc')):
-                await asyncio.sleep(delay)
-            reconnect = False
+        async def run_lane(lane):
+            state = states[lane]
+            delay = initial_delay
             while self.generations.get(room_id) == generation:
+                if delay:
+                    await asyncio.sleep(delay)
+                state.update(state='starting', retry_at=None)
+                publish()
+                stage = 'handshake_queue'
                 recorder = None
-                ws_task = None
                 try:
-                    if reconnect:
-                        delay = backoff_delay(self.failures[room_id], self.settings.retry_delay,
-                                              self.settings.retry_max_delay)
-                        await asyncio.sleep(min(self.settings.retry_max_delay, delay * random.uniform(1, 1.2)))
-                        room.update(status='capturing', error=None, next_retry_utc=None)
-                        self.store.room(room)
                     await self.direct.acquire_handshake_slot()
-                    danmu_info = await self.direct.fetch_danmu_info(real_room_id)
-                    if room.get('record_mode', 'none') != 'none':
-                        qn = (getattr(self.settings, 'direct_audio_qn', 80)
-                              if room.get('record_mode') == 'audio'
-                              else getattr(self.settings, 'direct_video_qn', 10000))
-                        stream_url = await self.direct.fetch_stream_url(real_room_id, qn=qn)
-                        recorder = Recording(self.settings, room)
-                        await recorder.start(stream_url)
-                    ws_task = asyncio.create_task(
-                        self.direct.stream_danmaku(real_room_id, on_danmaku, danmu_info=danmu_info)
-                    )
-                    healthy_started = time.monotonic()
-                    reset_budget = False
+                    if lane == 'messages':
+                        stage = 'message_info'
+                        info = await self.direct.fetch_danmu_info(real_room_id)
+                        stage = 'websocket'
+                        connected_at = None
+
+                        def on_danmaku(message):
+                            nonlocal connected_at
+                            if self.generations.get(room_id) != generation:
+                                return
+                            self.store.live_message(room_id, {**message, 'session_id': generation})
+                            if message.get('kind') == 'transport' and message.get('state') == 'connected':
+                                now = time.monotonic()
+                                if connected_at is None:
+                                    connected_at = now
+                                    state.update(state='active', error=None)
+                                    publish()
+                                elif state['attempts'] and now - connected_at >= 60:
+                                    state['attempts'] = 0
+                                    publish()
+
+                        await self.direct.stream_danmaku(real_room_id, on_danmaku, danmu_info=info)
+                        raise RuntimeError('direct_ws_ended')
+                    stage = 'stream_url'
+                    qn = (self.settings.direct_audio_qn if room['record_mode'] == 'audio'
+                          else self.settings.direct_video_qn)
+                    stream_url = await self.direct.fetch_stream_url(real_room_id, qn=qn)
+                    stage = 'recording_start'
+                    recorder = Recording(self.settings, room)
+                    await recorder.start(stream_url)
+                    stage = 'recording_progress'
+                    started = time.monotonic()
                     last_store = 0.0
                     while self.generations.get(room_id) == generation:
-                        if ws_task.done():
-                            await ws_task
-                            raise RuntimeError('direct_ws_ended')
-                        if recorder:
-                            await recorder.check()
-                            if time.monotonic() - last_store >= 10:
-                                room.update(recorder.snapshot())
-                                self.store.room(room)
-                                last_store = time.monotonic()
-                        elapsed_healthy = time.monotonic() - healthy_started >= 60
-                        media_healthy = recorder is None or recorder.progress_seconds >= 60
-                        if not reset_budget and elapsed_healthy and media_healthy:
-                            self.failures[room_id] = 0
-                            room.update(reconnect_attempts=0, next_retry_utc=None)
-                            self.store.room(room)
-                            reset_budget = True
-                        await asyncio.wait({ws_task}, timeout=3)
-                except asyncio.CancelledError:
+                        await recorder.check()
+                        now = time.monotonic()
+                        if now - last_store >= 10:
+                            room.update(recorder.snapshot())
+                            if recorder.progress_seconds > 0:
+                                state.update(state='active', error=None)
+                            if now - started >= 60 and recorder.progress_seconds >= 60:
+                                state['attempts'] = 0
+                            publish()
+                            last_store = now
+                        await asyncio.sleep(3)
+                except RoomNotLive:
                     raise
-                except RoomNotLive as error:
-                    self.failures[room_id] = 0
-                    room.update(status='stopped', error=None, reconnect_attempts=0,
-                                next_retry_utc=None, capture_live_status=error.live_status,
-                                recording_status='stopped')
-                    self.store.room(room)
-                    break
                 except Exception as error:
-                    self.failures[room_id] += 1
-                    exhausted = ('recording_refused' in str(error) or
-                                 self.failures[room_id] >= self.settings.max_reconnects)
-                    delay = backoff_delay(self.failures[room_id], self.settings.retry_delay,
-                                          self.settings.retry_max_delay)
+                    state['attempts'] += 1
+                    refused = 'recording_refused' in str(error)
+                    terminal = refused or state['attempts'] >= self.settings.max_reconnects
                     reason = f'{type(error).__name__}: {error}'
-                    if exhausted and 'recording_refused' not in str(error):
-                        reason = f'retry_exhausted: 连续失败{self.failures[room_id]}次；{reason}'
-                    room.update(status='error' if exhausted else 'reconnecting',
-                                reconnect_attempts=self.failures[room_id],
-                                next_retry_utc=None if exhausted else iso_ms((time.time() + delay) * 1000),
-                                error=reason)
-                    self.store.room(room)
-                    if exhausted:
-                        break
-                    reconnect = True
+                    if terminal and not refused:
+                        reason = f'retry_exhausted: 连续失败{state["attempts"]}次；{reason}'
+                    delay = min(self.settings.retry_max_delay, random.uniform(1, 1.2) * backoff_delay(
+                        state['attempts'], self.settings.retry_delay, self.settings.retry_max_delay))
+                    state.update(state='terminal' if terminal else 'retrying', error=reason,
+                                 retry_at=None if terminal else iso_ms((time.time() + delay) * 1000))
+                    self.store.event('direct_capture_failure', {'room_id': room_id, 'lane': lane,
+                                     'stage': getattr(error, 'capture_stage', stage), 'error_type': type(error).__name__,
+                                     'at_utc': iso_ms(time.time() * 1000), 'attempts': state['attempts'],
+                                     'terminal': terminal, 'retry_at': state['retry_at']})
+                    publish()
+                    if terminal:
+                        return
                 finally:
-                    async def cleanup_cycle():
+                    if recorder is not None:
                         try:
-                            if ws_task:
-                                ws_task.cancel()
-                                await asyncio.gather(ws_task, return_exceptions=True)
+                            await recorder.close()
+                        except Exception as error:
+                            self.store.event('direct_capture_failure', {'room_id': room_id, 'lane': lane,
+                                             'stage': 'recording_close', 'error_type': type(error).__name__,
+                                             'at_utc': iso_ms(time.time() * 1000)})
                         finally:
-                            if recorder:
-                                await recorder.close()
-                                room.update(recorder.snapshot(), recording_status='stopped')
-                                self.store.room(room)
-                    cleanup_task = asyncio.create_task(cleanup_cycle())
-                    try:
-                        await asyncio.shield(cleanup_task)
-                    except asyncio.CancelledError:
-                        await cleanup_task
-                        raise
+                            room.update(recorder.snapshot(), recording_status='stopped')
+                            publish()
+
+        workers = [asyncio.create_task(run_lane(lane)) for lane in lanes]
+        try:
+            await asyncio.gather(*workers)
+        except RoomNotLive as error:
+            for worker in workers:
+                worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+            room.update(status='stopped', error=None, reconnect_attempts=0, next_retry_utc=None,
+                        capture_live_status=error.live_status, recording_status='stopped', direct_lanes={})
+            self.store.room(room)
         finally:
+            for worker in workers:
+                if not worker.done():
+                    worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
             try:
                 self.store.live_message(room_id, {'kind': 'transport', 'state': 'disconnected',
                                                   'session_id': generation})
