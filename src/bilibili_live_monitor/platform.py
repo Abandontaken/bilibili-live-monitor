@@ -210,12 +210,17 @@ class Platform:
         matches = self.matching_candidates(url)
         ids = {identity for c in matches for identity in (c.get('room_id'), c['url'].rsplit('/', 1)[-1])}
         ids.update(room['room_id'] for c in matches if (room := self.retry_room(c)) is not None)
+        rooms = self.store.rooms()
+        if any(room['room_id'] in ids and room['room_id'] in self.monitor.tasks
+               and any(lane['state'] == 'terminal' for lane in room.get('direct_lanes', {}).values())
+               for room in rooms):
+            raise ValueError('该房间仍有采集链路在运行；请先停用房间，再恢复已停止的链路')
         for candidate in matches:
             candidate.update(blocked=False, selected=False, attempts=0, next_attempt=0,
                              last_error=None, watch_state='unknown', live_status=None,
                              offline_checks=0, guard_refused=None, blocked_alias=False,
                              next_guard_check=0)
-        for room in self.store.rooms():
+        for room in rooms:
             if room['room_id'] in ids and room['room_id'] not in self.monitor.tasks:
                 room['error'] = None
                 room.update(reconnect_attempts=0, next_retry_utc=None)

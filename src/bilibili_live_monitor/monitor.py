@@ -349,6 +349,8 @@ class Monitor:
         initial_delay = remaining_delay(room.get('next_retry_utc')) or 0
         retry_count = room.get('reconnect_attempts', 0)
         previous = room.get('direct_lanes') or {}
+        disabled = {lane: dict(state, state='terminal' if state['state'] == 'terminal' else 'stopped')
+                    for lane, state in previous.items() if lane not in lanes}
         states = {}
         for lane in lanes:
             old = previous.get(lane)
@@ -363,7 +365,7 @@ class Monitor:
             failed = max((s for s in states.values() if ended or s['state'] != 'terminal'),
                          key=lambda s: s['attempts'])
             retries = [s['retry_at'] for s in states.values() if s['retry_at']]
-            room.update(direct_lanes={k: dict(v) for k, v in states.items()},
+            room.update(direct_lanes={k: dict(v) for k, v in {**disabled, **states}.items()},
                         status='capturing' if active or pending else ('error' if ended else 'reconnecting'),
                         error=None if active or pending else failed['error'],
                         reconnect_attempts=min(s['attempts'] for s in active) if active else failed['attempts'],
@@ -479,7 +481,7 @@ class Monitor:
             await asyncio.gather(*workers, return_exceptions=True)
             room.update(status='stopped', error=None, reconnect_attempts=0, next_retry_utc=None,
                         capture_live_status=error.live_status, recording_status='stopped',
-                        direct_lanes={k: v for k, v in states.items()
+                        direct_lanes={k: v for k, v in {**disabled, **states}.items()
                                       if (v['error'] or '').startswith('recording_refused:')})
             self.store.room(room)
         finally:

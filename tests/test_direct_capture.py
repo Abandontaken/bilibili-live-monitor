@@ -1131,6 +1131,47 @@ async def test_direct_capture_keeps_peer_alive_after_lane_refusal(tmp_path, monk
 
 
 @pytest.mark.asyncio
+async def test_direct_refusal_survives_mode_changes_and_live_resume_is_explicit(tmp_path):
+    from bilibili_live_monitor.platform import Platform
+
+    store = Store(tmp_path / 'monitor.sqlite3')
+    monitor = Monitor(Settings(data_dir=tmp_path, capture_backend='direct', direct_handshake_interval=0), store)
+    rid, url = '123456', 'https://live.bilibili.com/123456'
+    store.room({'room_id': rid, 'url': url, 'status': 'stopped', 'record_mode': 'audio',
+                'direct_lanes': {'media': {'state': 'terminal', 'attempts': 1,
+                                           'error': 'recording_refused: stream_url', 'retry_at': None}}})
+    monitor.direct.resolve_room = AsyncMock(return_value={'live_status': 1, 'capture_room_id': rid,
+                                                         'url': url, 'real_room_id': rid, 'title': '', 'cover_url': ''})
+    monitor.direct.fetch_stream_url = AsyncMock()
+    monitor.direct.fetch_danmu_info = AsyncMock()
+    running = asyncio.Event()
+
+    async def live_ws(_, callback, **__):
+        callback({'kind': 'transport', 'state': 'connected', 'frame_received': True})
+        running.set()
+        await asyncio.Future()
+
+    monitor.direct.stream_danmaku = live_ws
+    platform = Platform(monitor)
+    platform.candidates[url] = {'url': url, 'room_id': rid}
+    try:
+        for mode in ('none', 'audio'):
+            running.clear()
+            await monitor.add(rid, 5, record_mode=mode)
+            await asyncio.wait_for(running.wait(), 2)
+            assert store.rooms()[0]['direct_lanes']['media']['state'] == 'terminal'
+            with pytest.raises(ValueError, match='先停用'):
+                platform.resume_candidate(url)
+            await monitor.stop(rid)
+        monitor.direct.fetch_stream_url.assert_not_awaited()
+        assert platform.resume_candidate(url)['accepted']
+        assert not store.rooms()[0].get('direct_lanes')
+    finally:
+        await monitor.close()
+        store.close()
+
+
+@pytest.mark.asyncio
 async def test_direct_stop_drains_recorder_close_during_retry(tmp_path, monkeypatch):
     store = Store(tmp_path / 'monitor.sqlite3')
     monitor = Monitor(Settings(data_dir=tmp_path, capture_backend='direct', direct_handshake_interval=0), store)
