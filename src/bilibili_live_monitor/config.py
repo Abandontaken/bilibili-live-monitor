@@ -41,6 +41,7 @@ class Settings:
     watch_poll_seconds: float = field(default_factory=lambda: float(os.getenv('WATCH_POLL_SECONDS', '30')))
     guard_poll_seconds: float = field(default_factory=lambda: float(os.getenv('GUARD_POLL_SECONDS', '3600')))
     babysitter_command: list[str] = field(default_factory=lambda: json.loads(os.getenv('BABYSITTER_COMMAND', '[]')))
+    message_alert_command: list[str] = field(default_factory=lambda: json.loads(os.getenv('MESSAGE_ALERT_COMMAND', '[]')))
     babysitter_interval_seconds: float = field(default_factory=lambda: float(os.getenv('BABYSITTER_INTERVAL_SECONDS', '300')))
     babysitter_timeout_seconds: float = field(default_factory=lambda: float(os.getenv('BABYSITTER_TIMEOUT_SECONDS', '120')))
 
@@ -75,6 +76,9 @@ class Settings:
             raise ValueError('连续重连次数至少为1，退避时间不得为负')
         if self.watch_poll_seconds < 5 or self.guard_poll_seconds < 60:
             raise ValueError('开播巡检至少5秒，舰队快照至少60秒')
+        if (not isinstance(self.message_alert_command, list) or
+                any(not isinstance(x, str) or not x for x in self.message_alert_command)):
+            raise ValueError('消息到达率告警命令需为JSON字符串数组')
         if (not isinstance(self.babysitter_command, list) or
                 any(not isinstance(x, str) or not x for x in self.babysitter_command) or
                 min(self.platform_tick_seconds, self.platform_start_concurrency,
@@ -170,6 +174,7 @@ def _neutral_settings_kwargs(backend: str = 'cdp') -> dict:
         'watch_poll_seconds': 30.0,
         'guard_poll_seconds': 3600.0,
         'babysitter_command': [],
+        'message_alert_command': [],
         'babysitter_interval_seconds': 300.0,
         'babysitter_timeout_seconds': 120.0,
     }

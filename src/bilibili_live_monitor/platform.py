@@ -1,8 +1,10 @@
 """持久化目标与有界执行层；AI通过候选排序、停止和发现建议异步管理。"""
 import asyncio
 import shutil
+import statistics
 import time
-from collections import Counter
+from collections import Counter, deque
+from contextlib import suppress
 from datetime import datetime, timezone
 from typing import Literal
 
@@ -13,6 +15,36 @@ from .direct_client import RoomNotLive
 from .retry import backoff_delay, remaining_delay
 from .room_status import guard_snapshot, room_statuses
 from .store import utc_now
+
+ARRIVAL_LOW_RATIO = 0.6
+ARRIVAL_LOW_SECONDS = 600
+ARRIVAL_MIN_ROOMS = 3
+ARRIVAL_ALERT_COOLDOWN = 6 * 3600
+ARRIVAL_ALERT_TIMEOUT = 60
+
+
+def arrival_summary(health):
+    """按已连接满5分钟的房间汇总广播到达率；实例整体变慢时中位数会一起下降。"""
+    ratios = {room_id: row['arrival_ratio'] for room_id, row in health.items() if 'arrival_ratio' in row}
+    return {'measured_rooms': len(ratios),
+            'median_ratio': round(statistics.median(ratios.values()), 2) if ratios else None,
+            'low_rooms': sorted(room_id for room_id, ratio in ratios.items() if ratio < ARRIVAL_LOW_RATIO)}
+
+
+async def send_arrival_alert(command):
+    """返回发送命令的结果：退出码，或启动失败、超时的异常类型名。"""
+    try:
+        process = await asyncio.create_subprocess_exec(*command, stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        try:
+            return await asyncio.wait_for(process.wait(), ARRIVAL_ALERT_TIMEOUT)
+        finally:
+            if process.returncode is None:
+                with suppress(ProcessLookupError):
+                    process.kill()
+                await process.wait()
+    except (OSError, TimeoutError) as error:
+        return type(error).__name__
 
 
 class Policy(BaseModel):
@@ -99,6 +131,10 @@ class Platform:
                 candidate.update(live_status=None, offline_checks=0, watch_state='unknown')
         self.active, self.launching = {}, {}
         self.loop_task = self.discovery_task = self.ai_task = None
+        self.health_task = self.alert_task = None
+        self.loop_lags = deque()
+        self.arrival_checked = time.monotonic()
+        self.arrival_low_since = None
         self.closed = False
         self.suspended = False
         self.reconcile_lock = asyncio.Lock()
@@ -368,6 +404,7 @@ class Platform:
     def summary(self):
         rooms = self.store.rooms()
         tasks = self.monitor.tasks
+        health = self.store.message_health()
         healthy = [r for r in rooms if r['room_id'] in tasks and r['status'] == 'capturing']
         return {'policy': self.policy.model_dump(), 'revision': self.revision,
                 'capacity': self.settings.max_rooms, 'active_tasks': len(tasks),
@@ -385,10 +422,52 @@ class Platform:
                 'candidates': list(self.candidates.values()), 'last_error': self.last_error,
                 'discovery_blocked': self.discovery_blocked, 'babysitter': self.last_ai,
                 'status_refused': self.status_refused,
-                'message_health': self.store.control('message_health', {}),
+                'message_health': health, 'message_arrival': arrival_summary(health),
+                'loop_lag_ms': {'last': round(self.loop_lags[-1][1] * 1000) if self.loop_lags else None,
+                                'max_60s': round(max(lag for _, lag in self.loop_lags) * 1000) if self.loop_lags else None},
                 'event_cursor': self.store.cursor()}
 
+    async def watch_health(self):
+        """每秒量一次事件循环延迟；每分钟判断一次消息到达率。"""
+        while True:
+            started = time.monotonic()
+            await asyncio.sleep(1)
+            now = time.monotonic()
+            self.loop_lags.append((now, max(0.0, now - started - 1)))
+            while self.loop_lags[0][0] < now - 60:
+                self.loop_lags.popleft()
+            if now - self.arrival_checked >= 60:
+                self.arrival_checked = now
+                with suppress(Exception):
+                    if command := self.check_arrival(now):
+                        self.alert_task = asyncio.create_task(self.alert(command))
+
+    async def alert(self, command):
+        self.event('message_arrival_alert', result=await send_arrival_alert(command))
+
+    def check_arrival(self, now):
+        """到达率中位数连续10分钟低于60%时记一条平台事件并返回告警命令（未配置则为None）；6小时内不重复。now为单调时钟。"""
+        summary = arrival_summary(self.store.message_health())
+        if summary['measured_rooms'] < ARRIVAL_MIN_ROOMS or summary['median_ratio'] >= ARRIVAL_LOW_RATIO:
+            self.arrival_low_since = None
+            return None
+        if self.arrival_low_since is None:
+            self.arrival_low_since = now
+        if (now - self.arrival_low_since < ARRIVAL_LOW_SECONDS or
+                time.time() - self.store.control('message_arrival_alerted', 0) < ARRIVAL_ALERT_COOLDOWN):
+            return None
+        self.event('message_arrival_low', **summary)
+        self.store.save_control('message_arrival_alerted', time.time())  # 落盘，进程重启不清空冷却
+        if not self.settings.message_alert_command:
+            return None
+        return (*self.settings.message_alert_command, '--subject', 'B 站直播消息到达率偏低', '--html',
+                f'<p>采集实例 {self.settings.data_dir.parent.name} 最近 10 分钟只收到预期的 '
+                f'{summary["median_ratio"]:.0%} 全站广播（{summary["measured_rooms"]} 个房间的中位数），'
+                '弹幕和礼物很可能在同比例丢失。6 小时内不再重复提醒。</p>',
+                '--idempotency-key', f'bili-message-arrival:{int(time.time())}')
+
     async def start(self):
+        self.health_task = asyncio.create_task(self.watch_health())
         self.loop_task = asyncio.create_task(self.run())
         if self.settings.babysitter_command:
             from .babysitter import babysit
@@ -608,7 +687,7 @@ class Platform:
     async def close(self):
         self.closed = True
         tasks = [t for t in (self.loop_task, self.discovery_task, self.ai_task, self.status_task,
-                            self.guard_task, *self.launching.values()) if t]
+                            self.guard_task, self.health_task, self.alert_task, *self.launching.values()) if t]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)

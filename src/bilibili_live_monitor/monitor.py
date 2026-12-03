@@ -14,6 +14,7 @@ from .browser import Browser, close_page, ensure_playing, room_url
 from .capture import close_pcm, read_pcm, start_pcm
 from .capture_recovery import CaptureRecovery, PageRecoveryRequired
 from .direct_client import DirectClient, RoomNotLive
+from .models import StateResponse
 from .pcm_recording import PCMRecording
 from .preview import Previews
 from .recording import Recording
@@ -126,13 +127,28 @@ class Monitor:
         except Exception as error:
             self.store.event('asr_error', {'error': f'{type(error).__name__}: {error}'})
 
-    def state(self):
-        rooms = self.store.rooms()
+    def state(self, *, lite=False, store=None, metrics=None):
+        """lite只含房间状态与指标，供健康检查和匿名看板；store可传入线程内的只读连接。"""
+        store = store or self.store
+        metrics = metrics or self.metrics()
+        cursor = store.cursor()
+        rooms = store.rooms()
         for room in rooms:
-            room['segments'] = self.store.segments(room['room_id'])
-            room['items'] = self.store.items(room['room_id'])
-            room['like_summary'] = self.store.like_summary(room['room_id'])
-        return {'rooms': rooms, **self.metrics(), 'cursor': self.store.cursor()}
+            room['segments'] = [] if lite else store.segments(room['room_id'])
+            room['items'] = [] if lite else store.items(room['room_id'])
+            if not lite:
+                room['like_summary'] = store.like_summary(room['room_id'])
+        return {'rooms': rooms, **metrics, 'cursor': cursor}
+
+    def state_json(self, metrics):
+        """完整快照在线程内用只读连接读取并序列化，不占用采集所在的事件循环；metrics须在事件循环内取好。"""
+        store = self.store.reader()
+        try:
+            store.db.execute('BEGIN')
+            data = self.state(store=store, metrics=metrics)
+        finally:
+            store.db.close()
+        return StateResponse.model_validate(data).model_dump_json().encode()
 
     def metrics(self):
         return {'asr_enabled': self.settings.asr_enabled or any(

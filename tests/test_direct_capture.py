@@ -339,7 +339,7 @@ async def test_rfc6455_fragmentation_ping_pong_and_store_pipeline(tmp_path):
         assert items[0]['text'] == '合成直连弹幕测试'
         assert items[0]['author'] == '甲***'
         assert items[0]['analysis_identity_basis'] == 'nickname'
-        health = store.control('message_health', {})['123456']
+        health = store.message_health()['123456']
         assert health['raw_events'] == 1 and health['state'] == 'disconnected'
     finally:
         store.close()
