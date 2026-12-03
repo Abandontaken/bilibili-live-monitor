@@ -292,7 +292,10 @@ class Automation:
                         self.tasks.pop(key)
                 for rid in self.rooms:
                     self.observe_state(rid)
-                    self.consume(rid)
+                    # 直连模式禁止欢迎；采集消息已由 monitor 独立落库，
+                    # 不在收包事件循环上逐房回读历史消息做欢迎去重。
+                    if not self._is_direct():
+                        self.consume(rid)
                     self.schedule_welcome(rid)
                 for key, notification in self.state['notifications'].items():
                     if notification['status'] == 'pending' and 'mail:'+key not in self.tasks:

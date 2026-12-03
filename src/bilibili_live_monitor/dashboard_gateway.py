@@ -365,8 +365,10 @@ def create_gateway(config, *, transport=None, prewarm_archives=False):
                 snap_cached = snapshot_cache.get(row['id'])
                 if snap_cached and time.monotonic() - snap_cached[0] < 0.5:
                     return snap_cached[1]
+            # 匿名看板不展示逐条消息和切片，只取轻量状态；旧版实例会忽略该参数并返回完整快照。
+            state_path = '/api/state?lite=1' if row.get('mode') == 'anonymous' else '/api/state'
             responses = await asyncio.gather(*(app.state.client.get(row['url'] + path)
-                for path in ('/api/state', '/api/platform', '/api/automation')))
+                for path in (state_path, '/api/platform', '/api/automation')))
             for response in responses:
                 response.raise_for_status()
             cached = session_cache.get(row['id'])

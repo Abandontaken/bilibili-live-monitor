@@ -778,10 +778,13 @@ class DirectClient:
             except Exception as exc:
                 last_conn_error = exc
                 if 'recording_refused' in str(exc):
+                    exc.capture_stage = 'websocket_connect'
                     raise
                 continue
         if ws is None:
-            raise RuntimeError(f'弹幕服务器连接失败: {last_conn_error}')
+            failure = RuntimeError(f'弹幕服务器连接失败: {last_conn_error}')
+            failure.capture_stage = 'websocket_connect'
+            raise failure from last_conn_error
 
         auth_body = json.dumps(
             {
@@ -856,6 +859,8 @@ class DirectClient:
                             raise RuntimeError(f'recording_refused: WebSocket Op8 异常状态 code={reply.get("code")}')
                 dispatch_messages(frame, on_danmaku, include_raw=True)
         except BaseException as exc:
+            if isinstance(exc, Exception):
+                exc.capture_stage = 'websocket_receive' if connected_reported else 'websocket_auth'
             if connected_reported and not isinstance(exc, asyncio.CancelledError):
                 on_danmaku({'kind': 'transport', 'state': 'error'})
             raise

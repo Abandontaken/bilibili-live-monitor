@@ -248,7 +248,7 @@ def cycle(config, path, mode, upload=True):
             atomic_json(path, state)
         try:
             platform = request(config['api'] + '/api/platform')
-            api_state = request(config['api'] + '/api/state')
+            api_state = request(config['api'] + '/api/state?lite=1')  # 只用房间状态；消息与切片另从会话库读取
             if terminal(config, platform, now):
                 state.update(stop_intent=True, cutoff=state.get('cutoff', frozen_cutoff(config, state, platform, now)))
                 atomic_json(path, state)

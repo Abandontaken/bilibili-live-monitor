@@ -16,7 +16,7 @@ from .browser import room_url
 from .config import load_settings
 from .models import CandidateResponse, HealthResponse, RoomResponse, StateResponse
 from .monitor import Monitor
-from .platform import Candidate, Decision, Platform, Policy, Unpark
+from .platform import Candidate, Decision, Platform, Policy, ResumeConflict, Unpark
 from .room_config import validate_rooms
 from .store import Store
 
@@ -212,9 +212,28 @@ def create_app(settings=None):
             raise HTTPException(503, '缩略图暂不可用') from error
         return Response(image, media_type='image/jpeg', headers={'Cache-Control': 'no-store'})
 
-    @app.get('/api/state', summary='获取房间与最近转写快照', response_model=StateResponse)
-    async def state():
-        return app.state.monitor.state()
+    state_lock = asyncio.Lock()
+    state_next = []
+
+    async def full_state():
+        """完整快照体积大：在线程里读取和序列化，同一时刻只生成一份；排队的请求共用下一份，轮询再多也不会连续堆叠。"""
+        monitor = app.state.monitor
+
+        async def build():
+            async with state_lock:
+                state_next.clear()  # 此后到达的请求要等更新的一份，保证读到自己之前的写入
+                return await asyncio.to_thread(monitor.state_json, monitor.metrics())
+        if not state_next:
+            state_next.append(asyncio.create_task(build()))
+        return await asyncio.shield(state_next[0])
+
+    @app.get('/api/state', summary='获取房间与最近转写快照；lite=1时不含逐条消息、切片和点赞汇总',
+             response_model=StateResponse)
+    async def state(lite: bool = False):
+        monitor = app.state.monitor
+        if lite:
+            return monitor.state(lite=True)
+        return Response(await full_state(), media_type='application/json')
 
     @app.get('/api/platform', summary='AI巡检摘要：目标、执行、候选与最近决策')
     async def platform_summary():
@@ -259,6 +278,8 @@ def create_app(settings=None):
     async def resume_candidate(room_id: str):
         try:
             return app.state.platform.resume_candidate(room_id)
+        except ResumeConflict as error:
+            raise HTTPException(409, str(error)) from error
         except (KeyError, ValueError) as error:
             raise HTTPException(404, '平台候选不存在') from error
 
@@ -341,9 +362,9 @@ def create_app(settings=None):
         monitor = app.state.monitor
 
         async def stream():
-            # 同一事件循环内取cursor和快照，中间不await，避免快照/订阅竞争丢事件。
+            # 先取cursor再生成快照：期间到达的事件会在快照之后重放，不会丢。
             cursor = monitor.store.cursor() if last_event_id is None else last_event_id
-            yield sse('snapshot', monitor.state())
+            yield f'event: snapshot\ndata: {(await full_state()).decode()}\n\n'
             while not await request.is_disconnected():
                 rows = monitor.store.events(cursor)
                 for row in rows:

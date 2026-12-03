@@ -22,7 +22,7 @@ def config(tmp_path):
 def fake_api(cfg, calls, *, status='error', live=True, mode='audio', asr=True):
     def request(url, data=None):
         calls.append((url, data))
-        if url.endswith('/api/state'):
+        if url.endswith('/api/state?lite=1'):
             return {'rooms': [{'room_id': '123456', 'status': status, 'recording_bytes': 100,
                               'record_mode': mode, 'asr_enabled': asr}], 'asr_ready': asr}
         if url.endswith('/api/platform'):
@@ -109,7 +109,7 @@ def test_refused_capture_is_not_resumed(tmp_path, monkeypatch):
     base = fake_api(cfg, calls)
     def request(url, data=None):
         result = base(url, data)
-        if url.endswith('/api/state'):
+        if url.endswith('/api/state?lite=1'):
             result['rooms'][0]['error'] = 'recording_refused: HTTP 403'
         return result
     monkeypatch.setattr(health, 'request', request)

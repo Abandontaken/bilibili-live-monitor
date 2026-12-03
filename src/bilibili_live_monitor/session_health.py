@@ -41,7 +41,7 @@ def ensure_scheduled(config, *, delay=INTERVAL):
 
 
 def inspect(config, previous, now):
-    state = request(config['api'] + '/api/state')
+    state = request(config['api'] + '/api/state?lite=1')  # 只用房间状态与ASR指标
     platform = request(config['api'] + '/api/platform')
     room = next((r for r in state['rooms'] if r['room_id'] == config['room_id']), {})
     candidate = next((r for r in platform['candidates'] if r['room_id'] == config.get('platform_room_id', config['room_id'])), {})
