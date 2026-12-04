@@ -26,6 +26,8 @@ async def run_rooms(tmp_path, monkeypatch, *, enabled):
     monitor = Monitor(Settings(data_dir=tmp_path, capture_backend='direct', direct_handshake_interval=0,
                                degraded_stream_reconnect=enabled), store)
     full, connections = [], {'111111': 0, '222222': 0}
+    reconnected = asyncio.Event()
+    had_broadcasts = asyncio.Event()
 
     async def info(_):
         return None
@@ -33,6 +35,8 @@ async def run_rooms(tmp_path, monkeypatch, *, enabled):
     async def stream(room_id, callback, **__):
         connections[str(room_id)] += 1
         callback({'kind': 'transport', 'state': 'connected', 'frame_received': True})
+        if str(room_id) == '222222' and connections['222222'] == 2:
+            reconnected.set()
         # 合成场景：222222 的第一条连接被分到降级流，重连后拿到完整流。
         if not (str(room_id) == '222222' and connections['222222'] == 1):
             full.append(callback)
@@ -44,10 +48,15 @@ async def run_rooms(tmp_path, monkeypatch, *, enabled):
             callback({'kind': 'transport', 'state': 'disconnected'})
 
     async def broadcaster():
+        ticks = 0
         while True:
             await asyncio.sleep(0.5)
             for callback in list(full):
                 callback({'kind': 'raw_event', 'packet': {'cmd': BROADCAST_COMMAND, 'data': {}}})
+            if full and all(connections.values()):
+                ticks += 1
+                if ticks == 5:
+                    had_broadcasts.set()
 
     monitor.direct.fetch_danmu_info = info
     monitor.direct.stream_danmaku = stream
@@ -57,7 +66,7 @@ async def run_rooms(tmp_path, monkeypatch, *, enabled):
         tasks.append(asyncio.create_task(monitor.capture_direct(
             {'room_id': rid, 'real_room_id': rid, 'record_mode': 'none'}, 'example')))
     try:
-        await asyncio.sleep(3)
+        await asyncio.wait_for((reconnected if enabled else had_broadcasts).wait(), timeout=15)
         events = [e for e in store.events(0) if e['kind'] == 'direct_stream_degraded']
         rooms = {row['room_id']: row for row in store.rooms()}
         return connections, events, rooms

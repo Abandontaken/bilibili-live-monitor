@@ -136,6 +136,8 @@ def observations(source):
 
 def summarize_gifters(source):
     """Group by private identity; publish only names and aggregate totals."""
+    manual_names = {str(data['sender_uid']): data['author'] for kind, _, data in source['items']
+                    if kind == 'gift' and data.get('identity_source') == 'manual'}
     people = {}
     for at, count, amount, uid, name in gift_observations(source):
         key = ('uid', str(uid)) if uid else ('unknown',)
@@ -144,7 +146,7 @@ def summarize_gifters(source):
                                      'gift_count':0, 'gift_count_unknown':0,
                                      'amount_milli':0, 'amount_unknown':0})
         if uid and name:
-            row['name'] = name
+            row['name'] = manual_names.get(str(uid), name)
         row['gift_count'] += count or 0
         row['gift_count_unknown'] += count is None
         row['amount_milli'] += amount or 0

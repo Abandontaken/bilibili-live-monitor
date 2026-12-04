@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import sqlite3
 import time
 from bisect import bisect_right
 from contextlib import ExitStack, closing
@@ -241,8 +242,8 @@ def overlay_session_gift_identities(
     return {**source, 'items': new_items}, counters
 
 
-def overlay_archive_gift_identities(source, warehouse_path, windows):
-    """周期统计复用数仓礼物字典；不使用需要单场上下文的榜单推断。"""
+def overlay_archive_gift_identities(source, warehouse_path, windows, *, session_configs=None):
+    """周期统计复用数仓归属；榜单结果只用于匹配到的完整冻结场次。"""
     from bisect import bisect_right
 
     starts = [start for start, _ in windows]
@@ -265,11 +266,18 @@ def overlay_archive_gift_identities(source, warehouse_path, windows):
         if part and part['needs_overlay']:
             part['raw'].append(row)
     names, md5, faces = _load_identity_dictionary(warehouse_path)
-    for part in parts.values():
+    for index, part in parts.items():
         if part['needs_overlay']:
             indices = part['indices']
+            span = windows[index]
+            cfg = (session_configs or {}).get(span)
+            try:
+                assignments = _load_blind_box_assignments(warehouse_path, cfg, span[1]) if cfg else None
+            except (OSError, sqlite3.Error, ValueError):
+                assignments = None
             resolved, _ = overlay_session_gift_identities(
                 {'items': [items[index] for index in indices], 'raw': part['raw']}, names, md5, faces,
+                assignments,
             )
             for index, row in zip(indices, resolved['items'], strict=True):
                 items[index] = row

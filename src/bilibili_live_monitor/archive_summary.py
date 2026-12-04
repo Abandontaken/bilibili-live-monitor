@@ -33,9 +33,10 @@ def summaries(source, sessions):
     return sorted(rows, key=lambda row: row['start_utc'], reverse=True)
 
 
-def shared_summaries(path, local_rows, origin=None):
+def shared_summaries(path, local_rows, origin=None, *, data=None):
     """投影已发布汇总字段；历史详情只使用显式配置的HTTPS来源。"""
-    data = json.loads(Path(path).read_text())
+    if data is None:
+        data = json.loads(Path(path).read_text())
     if not isinstance(data, dict) or not isinstance(data.get('sessions'), list):
         raise ValueError('汇总文件格式无效')
     matches = {row['start_utc']: row for row in local_rows}
@@ -82,3 +83,31 @@ def shared_summaries(path, local_rows, origin=None):
                        'key': match['key'] if match else None, 'has_result': bool(match and match['has_result']),
                        'detail_url': detail_url if not match or not match['has_result'] else None})
     return rows
+
+
+def apply_shared_period_shares(periods, shared, label):
+    """Project the archive's share and its denominator for the same date window."""
+    for period in periods:
+        key = tuple(period.get(field) for field in ('days', 'start', 'end'))
+        matches = [row for row in shared if isinstance(row, dict)
+                   and tuple(row.get(field) for field in ('days', 'start', 'end')) == key]
+        # A stale/missing shared figure must not fall back to an incompatible numerator.
+        period['gift_share'] = {'label': label, 'percentage': None}
+        if len(matches) != 1:
+            continue
+        row = matches[0]
+        share = row.get('gift_share')
+        unknown = row.get('gift_amount_unknown')
+        if row.get('gift_value_basis') != VALUE_BASIS or type(unknown) is not int or unknown < 0:
+            continue
+        if not isinstance(share, dict) or share.get('label') != label:
+            continue
+        values = {field: share.get(field) for field in ('percentage', 'confirmed_percentage')}
+        if any(value is not None and (type(value) not in (int, float) or not 0 <= value <= 100)
+               for value in values.values()):
+            continue
+        amount = row.get('gift_amount_yuan')
+        if type(amount) not in (int, float) or not math.isfinite(amount) or amount <= 0:
+            continue
+        period['gift_share'].update({field: value for field, value in values.items() if value is not None})
+        period.update(gift_amount_yuan=amount, gift_value_yuan=amount, gift_amount_unknown=unknown)

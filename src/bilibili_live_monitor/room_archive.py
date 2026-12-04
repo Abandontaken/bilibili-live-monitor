@@ -183,11 +183,17 @@ def archive_data(session_root, database, room_id, name, include_summaries=True, 
                     # 整份离线文件验证后才纳入，避免部分解析结果抬高覆盖率。
                     staged_coverage = []
                     warnings += 1
-            selected[directory.name] = priority, row, staged_coverage, has_offline, (start, end)
+            selected[directory.name] = priority, row, staged_coverage, has_offline, (start, end), cfg
         except (OSError, ValueError, TypeError, KeyError):
             warnings += 1
-    for _, row, staged_coverage, has_offline, span in selected.values():
+    session_configs = {}
+    for _, row, staged_coverage, has_offline, span, cfg in selected.values():
         sessions.append(row)
+        if row['status'] == 'completed' and cfg.get('database') and cfg.get('start_utc'):
+            if span in session_configs:
+                session_configs[span] = None
+            else:
+                session_configs[span] = cfg
         coverage.extend(staged_coverage)
         if has_offline:
             offline_keys.add(row['key'])
@@ -309,6 +315,7 @@ def archive_data(session_root, database, room_id, name, include_summaries=True, 
                 {'items': gift_items_only, 'raw': [row for row in source['raw']
                                                    if isinstance(row[2], dict) and row[2] and row[1] in gift_cmds]},
                 Path(warehouse_database), gift_scope_windows(sessions, windows, sources),
+                session_configs=session_configs,
             )['items']
         except (OSError, sqlite3.Error, ValueError, TypeError):
             warnings += 1
