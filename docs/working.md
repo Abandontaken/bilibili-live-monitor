@@ -1,5 +1,9 @@
 # 工作记录
 
+## 主播画像与公会只读查询
+
+- 新增 `bili-live anchor-profile` CLI 与子 skill `skills/bilibili-live-monitor/anchor-profile.md`，支持 `--uid` 或 `--room-id` 免登录只读查询 B 站官方非 WBI 公开画像与 LAPLACE 公会增强信息（可选 `--with-history` 与 `--skip-laplace`）。不启 Chrome、不改采集进程或数仓；第三方接口遇 `403`/`429` 质询立即熔断并保留官方数据。
+
 ## 周期录像归档：保留已确认损坏的源文件
 
 - 识别帧探测中的 AAC 缓冲区耗尽，以及转码阶段由输入解码器明确报告的损坏帧。原片保留并写入跳过回执；原片或参数依赖变化后可重检。编码器、磁盘、输出校验和进程终止仍记为失败。
