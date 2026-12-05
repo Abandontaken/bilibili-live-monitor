@@ -7,6 +7,23 @@ import pytest
 from bilibili_live_monitor import warehouse_remote_backfill as backfill
 
 
+def test_public_backfill_uses_native_same_session_gift_name_not_old_page_or_global_name():
+    old = [('gift', 't1', {'author': 'Visible Here', 'gift': {'sender_uid': '11'}}),
+           ('gift', 't2', {'author': 'V***', 'identity_status': 'unresolved', 'gift': {}}),
+           ('gift', 't3', {'author': 'V***', 'identity_status': 'unresolved', 'gift': {}}),
+           ('gift', 't4', {'author': '神秘人', 'sender_hidden': True, 'gift': {}}),
+           ('danmaku', 't5', {'author': 'Chat Only', 'sender_uid': '22'})]
+    resolved = [old[0], ('gift', 't2', {'author': 'Global Name', 'sender_uid': '11', 'identity_status': 'uid'}),
+                ('gift', 't3', {'author': 'Visible Here', 'sender_uid': '22', 'identity_status': 'uid'}),
+                ('gift', 't4', {'author': 'Global Name', 'sender_uid': '11', 'identity_status': 'uid'}), old[4]]
+    names = backfill._native_gift_names({'items': old})
+    merged = backfill._private_identity_source({'items': old}, {'items': resolved})
+    result = backfill._public_gift_source(merged, names)
+    assert [item['author'] for _, _, item in result['items']] == [
+        'Visible Here', 'Visible Here', '已识别观众', '神秘人', 'Chat Only',
+    ]
+
+
 def test_partial_upload_retries_without_overwriting_unrelated_remote(tmp_path, monkeypatch):
     cfg_path = tmp_path / 'config.json'
     cfg_path.write_text('{}')

@@ -4,6 +4,7 @@ import random
 import time
 import uuid
 import wave
+from collections import deque
 from datetime import datetime, timezone
 
 import numpy as np
@@ -19,6 +20,7 @@ from .pcm_recording import PCMRecording
 from .preview import Previews
 from .recording import Recording
 from .retry import backoff_delay, remaining_delay
+from .store import BROADCAST_COMMAND
 
 PAGE_INSPECTION_SCRIPT = '''pause => {
     if(pause&&!window.__liveMonitorPauseGuard){
@@ -43,6 +45,26 @@ PAGE_INSPECTION_SCRIPT = '''pause => {
         return r.width>0&&r.height>0&&s.visibility!=='hidden'&&s.opacity!=='0';});
     return {attention:visible?'verification_or_login':null};
 }'''
+
+
+# 上游会把一部分匿名连接分到几乎不下发消息的降级流，连接本身保持健康。全站广播每30秒一条、
+# 所有房间同时收到，所以用其他连接收到而本连接没收到的广播条数来识别降级流。
+DEGRADED_WINDOW_SECONDS = 105
+DEGRADED_GRACE_SECONDS = 12
+DEGRADED_MISSED_BROADCASTS = 2
+DEGRADED_POLL_SECONDS = 5
+DEGRADED_FREE_RECONNECTS = 3
+DEGRADED_BACKOFF_SECONDS = 30
+
+
+class DegradedStream(Exception):
+    pass
+
+
+def missed_broadcasts(ticks, own, connected_at, now):
+    start = max(connected_at + DEGRADED_GRACE_SECONDS, now - DEGRADED_WINDOW_SECONDS)
+    return sum(1 for tick in ticks if start <= tick <= now - DEGRADED_GRACE_SECONDS
+               and not any(abs(tick - seen) <= DEGRADED_GRACE_SECONDS for seen in own))
 
 
 def iso_ms(milliseconds):
@@ -92,6 +114,7 @@ class Monitor:
         self.pending_finishes = set()
         self.queue = AudioQueue(maxsize=settings.queue_size)
         self.tasks, self.pages, self.generations = {}, {}, {}
+        self.broadcast_ticks = deque(maxlen=16)
         self.pending = set()
         self.stopping = set()
         self.stop_tasks = {}
@@ -407,12 +430,20 @@ class Monitor:
                         info = await self.direct.fetch_danmu_info(real_room_id)
                         stage = 'websocket'
                         connected_at = None
+                        broadcasts = deque(maxlen=16)
 
                         def on_danmaku(message):
                             nonlocal connected_at
                             if self.generations.get(room_id) != generation:
                                 return
                             self.store.live_message(room_id, {**message, 'session_id': generation})
+                            if (message.get('kind') == 'raw_event'
+                                    and message['packet'].get('cmd') == BROADCAST_COMMAND):
+                                now = time.monotonic()
+                                broadcasts.append(now)
+                                ticks = self.broadcast_ticks
+                                if not ticks or now - ticks[-1] > DEGRADED_GRACE_SECONDS:
+                                    ticks.append(now)
                             if message.get('kind') == 'transport' and message.get('state') == 'connected':
                                 now = time.monotonic()
                                 if connected_at is None:
@@ -423,7 +454,34 @@ class Monitor:
                                     state['attempts'] = 0
                                     publish()
 
-                        await self.direct.stream_danmaku(real_room_id, on_danmaku, danmu_info=info)
+                        async def watch_degraded():
+                            while True:
+                                slept = time.monotonic()
+                                await asyncio.sleep(DEGRADED_POLL_SECONDS)
+                                if time.monotonic() - slept > DEGRADED_POLL_SECONDS + DEGRADED_GRACE_SECONDS / 2:
+                                    # 事件循环卡顿会让同一条广播在各连接上的处理时刻错开，这批节拍不能再当参照。
+                                    self.broadcast_ticks.clear()
+                                    continue
+                                if len(broadcasts) >= 2:
+                                    state['degraded'] = 0
+                                if connected_at is not None and missed_broadcasts(
+                                        self.broadcast_ticks, broadcasts, connected_at,
+                                        time.monotonic()) >= DEGRADED_MISSED_BROADCASTS:
+                                    raise DegradedStream
+
+                        stream = asyncio.create_task(
+                            self.direct.stream_danmaku(real_room_id, on_danmaku, danmu_info=info))
+                        watchers = {stream}
+                        if self.settings.degraded_stream_reconnect:
+                            watchers.add(asyncio.create_task(watch_degraded()))
+                        try:
+                            done, _ = await asyncio.wait(watchers, return_when=asyncio.FIRST_COMPLETED)
+                        finally:
+                            for watcher in watchers:
+                                watcher.cancel()
+                            await asyncio.gather(*watchers, return_exceptions=True)
+                        for watcher in done:
+                            watcher.result()
                         raise RuntimeError('direct_ws_ended')
                     stage = 'stream_url'
                     qn = (self.settings.direct_audio_qn if room['record_mode'] == 'audio'
@@ -449,6 +507,14 @@ class Monitor:
                         await asyncio.sleep(3)
                 except RoomNotLive:
                     raise
+                except DegradedStream:
+                    # 不计入失败次数。前几次立即重连，连续拿到降级流后逐步退避，免得长期占满握手队列。
+                    state['degraded'] = state.get('degraded', 0) + 1
+                    over = state['degraded'] - DEGRADED_FREE_RECONNECTS
+                    delay = min(self.settings.retry_max_delay, DEGRADED_BACKOFF_SECONDS * 2 ** (over - 1)) if over > 0 else 0
+                    self.store.event('direct_stream_degraded', {
+                        'room_id': room_id, 'at_utc': iso_ms(time.time() * 1000), 'consecutive': state['degraded'],
+                        'connected_seconds': round(time.monotonic() - connected_at)})
                 except Exception as error:
                     state['attempts'] += 1
                     refused = 'recording_refused' in str(error)

@@ -41,6 +41,7 @@ class Settings:
     watch_poll_seconds: float = field(default_factory=lambda: float(os.getenv('WATCH_POLL_SECONDS', '30')))
     guard_poll_seconds: float = field(default_factory=lambda: float(os.getenv('GUARD_POLL_SECONDS', '3600')))
     babysitter_command: list[str] = field(default_factory=lambda: json.loads(os.getenv('BABYSITTER_COMMAND', '[]')))
+    degraded_stream_reconnect: bool = field(default_factory=lambda: os.getenv('DEGRADED_STREAM_RECONNECT', '1') != '0')
     message_alert_command: list[str] = field(default_factory=lambda: json.loads(os.getenv('MESSAGE_ALERT_COMMAND', '[]')))
     babysitter_interval_seconds: float = field(default_factory=lambda: float(os.getenv('BABYSITTER_INTERVAL_SECONDS', '300')))
     babysitter_timeout_seconds: float = field(default_factory=lambda: float(os.getenv('BABYSITTER_TIMEOUT_SECONDS', '120')))
@@ -175,6 +176,7 @@ def _neutral_settings_kwargs(backend: str = 'cdp') -> dict:
         'guard_poll_seconds': 3600.0,
         'babysitter_command': [],
         'message_alert_command': [],
+        'degraded_stream_reconnect': True,
         'babysitter_interval_seconds': 300.0,
         'babysitter_timeout_seconds': 120.0,
     }

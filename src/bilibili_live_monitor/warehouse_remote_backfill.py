@@ -3,6 +3,7 @@ import fcntl
 import hashlib
 import html
 import json
+import logging
 import os
 import posixpath
 import re
@@ -17,8 +18,9 @@ from urllib.parse import unquote, urlsplit
 from zoneinfo import ZoneInfo
 
 from . import warehouse_backfill as local_backfill
-from .activity_summary import render_gifters
+from .activity_summary import render_gifters, summarize_gifters
 from .activity_table import row_views
+from .gift_identity_overrides import apply_gift_identity_overrides
 from .live_share import atomic_json
 from .live_share_control import load_config, source_at_cutoff, verify_snapshot
 from .session_runner import read_remote_artifact, verify_remote
@@ -30,8 +32,10 @@ from .warehouse_backfill import (
     assert_distinct_warehouse_path,
     overlay_session_gift_identities,
 )
+from .warehouse_protocol import clean_uname, is_masked_name, pos_int
 
 FILES = ('index.html', 'snapshot.json')
+PRIVATE_GIFT_SUMMARY = 'gift_identity_summary.json'
 ACCOUNTING = ('gift_count', 'gift_count_unknown', 'gift_amount_yuan', 'gift_amount_unknown')
 
 # Compare at the write destination under a directory lock, not just at the CDN.
@@ -223,6 +227,44 @@ def _update_html(page, previous, gifts, activity):
     return _replace_section(page, 'activity-summary', update)
 
 
+def _native_gift_names(source):
+    names = {}
+    for kind, _, data in source['items']:
+        if kind != 'gift' or data.get('sender_hidden') or data.get('identity_status') in (
+            'unresolved', 'unresolved_md5',
+        ):
+            continue
+        uid = pos_int((data.get('gift') or {}).get('sender_uid')) or pos_int(data.get('sender_uid'))
+        name = clean_uname(data.get('author'))
+        if uid and name and not is_masked_name(name):
+            names[uid] = name
+    return names
+
+
+def _public_gift_source(resolved, names):
+    items = []
+    for kind, stamp, data in resolved['items']:
+        uid = pos_int(data.get('sender_uid'))
+        if kind == 'gift' and data.get('identity_status') == 'uid' and not data.get('sender_hidden'):
+            data = {**data, 'author': names.get(uid, '已识别观众')}
+        items.append((kind, stamp, data))
+    return {**resolved, 'items': items}
+
+
+def _private_identity_source(source, resolved):
+    items = []
+    for old, new in zip(source['items'], resolved['items'], strict=True):
+        kind, _, data = new
+        name = clean_uname(data.get('author'))
+        if (kind == 'gift' and data.get('identity_status') == 'uid' and pos_int(data.get('sender_uid'))
+                and not old[2].get('sender_hidden') and not data.get('sender_hidden')):
+            items.append((kind, new[1], {**data, 'author': name if name and not is_masked_name(name)
+                                          else '已识别观众'}))
+        else:
+            items.append(old)
+    return {**source, 'items': items}
+
+
 def _session(workspace, warehouse, dictionary, execute, target):
     cfg_path = workspace / 'config.json'
     wf_path = workspace / 'workflow.json'
@@ -247,15 +289,19 @@ def _session(workspace, warehouse, dictionary, execute, target):
             return 'skipped_target_changed'
         public = workspace / 'public'
         pending = workspace / 'identity_remote_pending.json'
-        paths = [cfg_path, wf_path, pending, public, *(public / name for name in FILES)]
+        private = workspace / PRIVATE_GIFT_SUMMARY
+        paths = [cfg_path, wf_path, pending, private, public, *(public / name for name in FILES)]
         if Path(config['workspace']).resolve() != workspace.resolve() or any(p.is_symlink() for p in paths):
             return 'skipped_workspace_mismatch'
         if not all((public / name).is_file() for name in FILES):
             return 'skipped_missing_files'
         if pending.exists():
+            transaction = json.loads(pending.read_text())
+            if transaction.get('identity_projection') != 1:
+                return 'skipped_legacy_pending'
             if not execute:
                 return 'pending_publication'
-            _apply(config, workflow, pending, json.loads(pending.read_text()))
+            _apply(config, workflow, pending, transaction)
             return 'published'
         assert_distinct_warehouse_path(warehouse, [Path(config['database'])])
         _, cutoff, source = source_at_cutoff(config)
@@ -265,18 +311,22 @@ def _session(workspace, warehouse, dictionary, execute, target):
         snapshot = json.loads((public / 'snapshot.json').read_text())
         resolved, _ = overlay_session_gift_identities(source, *dictionary(), assignments)
         previous = snapshot['gift_summary']
-        # A remote page may use identities already visible in its own gift table.
-        # Do not publish new cross-room names or stable hash fragments.
-        allowed_names = {row['name'] for row in previous}
-        resolved['items'] = [
-            new if new[0] != 'gift' or new[2].get('author') in allowed_names else old
-            for old, new in zip(source['items'], resolved['items'], strict=True)
-        ]
-        gifts, activity = _recompute_summaries(snapshot, resolved, cutoff)
+        # The old page is not proof of identity. Use names the platform sent
+        # with this UID on an unmasked gift in the same session.
+        names = _native_gift_names(source)
+        allowed_names = {row['name'] for row in summarize_gifters(source)} | set(names.values()) | {'已识别观众'}
+        merged = _private_identity_source(source, resolved)
+        try:
+            private_gifts = summarize_gifters(apply_gift_identity_overrides(merged, config, cutoff))
+        except (OSError, KeyError, TypeError, ValueError):
+            logging.getLogger(__name__).warning('私有人工归属未能应用，继续自动公开回填')
+            private_gifts = None
+        gifts, activity = _recompute_summaries(snapshot, _public_gift_source(merged, names), cutoff)
         if {row['name'] for row in gifts} - allowed_names:
             return 'skipped_new_public_names'
         for key in ('gift_count', 'gift_count_unknown', 'value_yuan', 'amount_unknown'):
-            if round(sum(row.get(key, 0) for row in gifts), 3) != round(sum(row.get(key, 0) for row in previous), 3):
+            if len({round(sum(row.get(key, 0) for row in rows), 3)
+                    for rows in (gifts, previous, private_gifts if private_gifts is not None else gifts)}) != 1:
                 return 'skipped_accounting_mismatch'
         for old, new in zip(snapshot['activity_summary'], activity, strict=True):
             if any(old.get(key) != new.get(key) for key in ACCOUNTING):
@@ -284,6 +334,11 @@ def _session(workspace, warehouse, dictionary, execute, target):
         # Only take identity metrics from the recomputation; preserve existing time/amount rules.
         activity = [{**old, **{key: new[key] for key in ('gift_users', 'gift_users_unknown_events')}}
                     for old, new in zip(snapshot['activity_summary'], activity, strict=True)]
+        if execute and private_gifts is not None:
+            summary = {'session_start': snapshot['session_start'], 'updated_at': snapshot['updated_at'],
+                       'gift_summary': private_gifts}
+            if not private.is_file() or json.loads(private.read_text()) != summary:
+                _write_pending(private, summary)
         if previous == gifts and snapshot['activity_summary'] == activity:
             return 'unchanged'
         before = {name: _hash((public / name).read_bytes()) for name in FILES}
@@ -296,7 +351,8 @@ def _session(workspace, warehouse, dictionary, execute, target):
         files = {'index.html': page,
                  'snapshot.json': json.dumps({**snapshot, 'gift_summary': gifts, 'activity_summary': activity},
                                              ensure_ascii=False, separators=(',', ':'))}
-        transaction = {'target': [config['remote'], config['url']], 'before': before, 'files': files,
+        transaction = {'identity_projection': 1, 'target': [config['remote'], config['url']],
+                       'before': before, 'files': files,
                        'config_hash': _hash(cfg_path.read_bytes())}
         with tempfile.TemporaryDirectory(dir=workspace) as directory:
             for name, text in files.items():

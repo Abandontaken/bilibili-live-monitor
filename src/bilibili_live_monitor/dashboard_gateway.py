@@ -217,6 +217,7 @@ def create_gateway(config, *, transport=None, prewarm_archives=False):
     resources_url = resource_url(config.get('resources_url'))
     message_database = config.get('message_database')
     instances = validate_instances(config['instances'])
+    private_identity_login = config.get('private_gift_identity_login')
     enable_prewarm = bool(prewarm_archives or config.get('prewarm_archives'))
     archive_cache = {}
     archive_locks = {}
@@ -259,15 +260,19 @@ def create_gateway(config, *, transport=None, prewarm_archives=False):
                                         warehouse_database=archive.get('warehouse_database'))
         data['mode'] = row.get('mode', 'account')
         if summary_file:
-            from .archive_summary import shared_summaries
+            from .archive_summary import apply_shared_period_shares, shared_summaries
+            shared = await asyncio.to_thread(lambda: json.loads(Path(summary_file).read_text()))
             data['summaries'] = await asyncio.to_thread(shared_summaries, summary_file,
                 [{**s, 'start_utc': s['start']} for s in data['sessions']],
-                archive.get('summary_origins', {}).get(room_id))
+                archive.get('summary_origins', {}).get(room_id), data=shared)
             data['summary_source'] = 'shared'
             if ('gift_share' in data and archive.get('gift_share', {}).get(room_id, {})
                     .get('overall_from_summaries') is True):
                 from .period_overview import summary_gift_share
                 data['gift_share'] = summary_gift_share(data['summaries'], data['gift_share']['label'])
+                periods = shared.get('periods')
+                if isinstance(periods, list):
+                    apply_shared_period_shares(data['periods'], periods, data['gift_share']['label'])
         archive_cache[ident, room_id] = time.monotonic(), data, computed_day
         return data
 
@@ -350,7 +355,8 @@ def create_gateway(config, *, transport=None, prewarm_archives=False):
     async def revalidate_pages(request, call_next):
         # 页面每次向服务器确认版本，部署后不会继续用缓存里的旧页面；带哈希的资源仍可缓存。
         response = await call_next(request)
-        if response.headers.get('content-type', '').startswith('text/html'):
+        if (response.headers.get('content-type', '').startswith('text/html')
+                and 'cache-control' not in response.headers):
             response.headers['Cache-Control'] = 'no-cache'
         return response
 
@@ -485,7 +491,7 @@ def create_gateway(config, *, transport=None, prewarm_archives=False):
 
     @app.get('/instances/{ident}/sessions/{key}/')
     @app.get('/instances/{ident}/sessions/{key}/{asset}')
-    async def session_file(ident: str, key: str, asset: str = 'index.html'):
+    async def session_file(request: Request, ident: str, key: str, asset: str = 'index.html'):
         row = instance(ident)
         if not re.fullmatch(r'[a-f0-9]{24}', key) or asset not in ('index.html', 'snapshot.json', 'data.json') or not row.get('session_root'):
             raise HTTPException(404, '结果不存在')
@@ -565,9 +571,25 @@ def create_gateway(config, *, transport=None, prewarm_archives=False):
                     except (OSError, ValueError, TypeError):
                         navigation = {}
                     navigation['home_url'] = link
-                    page = session_overview(path.read_text(), row['archive']['rooms'][rid], snapshot,
+                    page = path.read_text()
+                    private = False
+                    # This opt-in is for a loopback backend behind Tailscale Serve only.
+                    if (rid in archive.get('private_gift_identity_rooms', []) and private_identity_login
+                            and request.headers.get('tailscale-user-login') == private_identity_login
+                            and snapshot.get('phase') == 'completed'):
+                        from .activity_summary import render_gifters
+                        from .warehouse_remote_backfill import PRIVATE_GIFT_SUMMARY, _replace_section
+                        try:
+                            merged = read_object(root, root / key / PRIVATE_GIFT_SUMMARY)
+                            if all(merged.get(k) == snapshot.get(k) for k in ('session_start', 'updated_at')):
+                                page = _replace_section(page, 'gift-summary',
+                                                        lambda _: render_gifters(merged['gift_summary']))
+                                private = True
+                        except (OSError, ValueError, TypeError, KeyError):
+                            pass
+                    page = session_overview(page, row['archive']['rooms'][rid], snapshot,
                                             navigation=navigation)
-                    return HTMLResponse(page)
+                    return HTMLResponse(page, headers={'Cache-Control': 'private, no-store'} if private else None)
             except (OSError, ValueError, TypeError):
                 pass
         return FileResponse(path)
