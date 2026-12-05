@@ -51,6 +51,16 @@ def command(args, **kwargs):
     return subprocess.run(args, check=True, capture_output=True, timeout=3600, **kwargs)
 
 
+def transcode(args, **kwargs):
+    try:
+        return command(args, **kwargs)
+    except subprocess.CalledProcessError as error:
+        if archive_policy.transcode_input_decode_error(error):
+            raise ArchiveSkip('source_decode_error', '转码时原片解码损坏，保留原片：' + str(error.stderr)[-1500:],
+                              warning=True) from error
+        raise
+
+
 def probe(path, *, frames=False):
     args = ['ffprobe', '-v', 'error', '-show_format', '-show_streams', '-of', 'json']
     if frames:
@@ -303,7 +313,7 @@ def _encode(item, lock_fd, *, scratch_dir=None):
     if target.exists() or scratch_dir is None and receipt_path(source).exists():
         raise ValueError('归档目标已存在，先inspect，不覆盖')
     try:
-        command(['nice', '-n', '10', 'ffmpeg', '-hide_banner', '-nostdin', '-v', 'error', '-xerror', '-n',
+        transcode(['nice', '-n', '10', 'ffmpeg', '-hide_banner', '-nostdin', '-v', 'error', '-xerror', '-n',
                  '-threads', '2', '-filter_threads', '2', '-copyts',
                  '-reinit_filter', '0',
                  '-i', str(media_source), '-map', '0:v:0', '-map', '0:a:0',
