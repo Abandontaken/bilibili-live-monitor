@@ -17,7 +17,7 @@ def _workspace(tmp_path, **settings):
     root.mkdir(parents=True)
     (tmp_path / '.env').write_text('OPENCODE_BASE_URL=http://127.0.0.1:4096\nOPENCODE_PASSWORD=synthetic\n')
     config = tmp_path / 'automation.json'
-    config.write_text(json.dumps({'rooms': {'196': {}, '255': {}}, 'session_workflow': {
+    config.write_text(json.dumps({'rooms': {'room-alpha': {}, 'room-beta': {}}, 'session_workflow': {
         'api': 'http://127.0.0.1:8765', 'launcher': 'http://127.0.0.1:7997', 'workspace_root': str(root),
         'opencode_cwd': str(tmp_path), 'opencode_project': str(tmp_path), 'finalize_parallel': True, **OLD, **settings}}))
     return config, root
@@ -59,9 +59,10 @@ def test_scan_sessions_marks_only_unsubmitted_unfrozen_sessions(tmp_path):
     staged.joinpath('workflow.json').write_text(json.dumps([1]))
     unstaged = _session(root, 'g' * 24)
     unstaged.joinpath('workflow.json').write_text(json.dumps({}))
+    _session(root, 'h' * 24, stage='sealing')
     rows = {row['key']: row['eligible'] for row in route.scan_sessions(root, AFTER)}
     assert rows == {'a' * 24: True, 'b' * 24: False, 'c' * 24: False, 'd' * 24: False, 'e' * 24: False,
-                    'g' * 24: False}
+                    'g' * 24: False, 'h' * 24: False}
     assert 'f' * 24 not in rows
 
 
@@ -83,7 +84,7 @@ def test_apply_reloads_and_migrates_only_eligible_sessions(tmp_path, monkeypatch
     receipt = json.loads(Path(result['receipt']).read_text())
     assert receipt['before'] == OLD and receipt['migrated'][0]['written'] is True
     assert json.loads(Path(receipt['backup']).read_text())['session_workflow']['final_model'] == OLD['final_model']
-    latest = json.loads((config.parent / 'final_model_switches/latest.json').read_text())
+    latest = json.loads((config.parent / 'final_model_switches/latest.automation.json').read_text())
     assert latest['receipt'] == result['receipt'] and latest['config'] == str(config.resolve()) and latest['rolled_back'] is False
 
 
@@ -121,7 +122,7 @@ def test_apply_restores_config_when_reload_is_not_accepted(tmp_path, monkeypatch
     code, result = route.apply(config, 'new-provider/new-model', 'new-agent', migrate_live=True)
     assert code == 2 and result['applied'] is False and config.read_bytes() == original
     assert json.loads((root / ('a' * 24) / 'config.json').read_text())['final_model'] == OLD['final_model']
-    assert len(calls) == (2 if failure == 'unknown' else 1)
+    assert len(calls) == (1 if failure == 'rejected' else 2)
     assert json.loads(Path(result['receipt']).read_text())['rolled_back'] is True
 
 
@@ -215,7 +216,7 @@ def test_schedule_persists_command_with_explicit_source(tmp_path, monkeypatch):
                  'diagnose_on_failure': False}]
     monkeypatch.setattr(route, 'http', fake_http)
     code, result = route.schedule(config, 'new-provider/new-model', 'new-agent', '2100-01-01T00:00:00-08:00', migrate_live=True)
-    assert code == 0 and result['scheduled'] and result['job_id'] == 'synthetic-job'
+    assert code == 0 and result['registered'] and result['verified'] and result['job_id'] == 'synthetic-job'
     payload = payloads[0]
     assert payload['command'][2:6] == ['bilibili_live_monitor', 'final-model', 'set', '--config']
     assert payload['command'][-1] == '--migrate-live' and '--no-canary' not in payload['command']
@@ -235,7 +236,7 @@ def test_schedule_reports_failure_when_readback_lacks_diagnostic_opt_out(tmp_pat
     monkeypatch.setattr(route, 'http', lambda url, data=None, **kwargs: (
         {'scheduled_job_id': 'synthetic-job'} if url.endswith('/run') else [{'id': 'synthetic-job', 'status': 'pending'}]))
     code, result = route.schedule(config, 'new-provider/new-model', 'new-agent', '2100-01-01T00:00:00-08:00')
-    assert code == 1 and result['job_id'] == 'synthetic-job' and result['note']
+    assert code == 0 and result['registered'] and not result['verified'] and result['note']
 
 
 def test_canary_only_handles_own_session_tree_and_binds_marker_read(tmp_path, monkeypatch):
@@ -270,7 +271,8 @@ def test_canary_only_handles_own_session_tree_and_binds_marker_read(tmp_path, mo
             seen['polls'] = seen.get('polls', 0) + 1
             text = Path(seen['marker']).read_text() if seen['polls'] > 1 else 'still working'
             return [{'info': {'role': 'assistant', 'providerID': 'new-provider', 'modelID': 'new-model'},
-                     'parts': [{'type': 'tool', 'tool': 'task'}, {'type': 'text', 'text': text}]}]
+                     'parts': [{'type': 'tool', 'tool': 'task', 'state': {'status': 'completed'}},
+                               {'type': 'text', 'text': text}]}]
         return {}
     monkeypatch.setattr(route, 'oc', fake_oc)
     evidence = route.canary({'opencode_cwd': str(tmp_path), 'opencode_project': str(tmp_path)}, 'new-provider/new-model',
@@ -303,10 +305,68 @@ def test_canary_fails_when_marker_was_not_read_by_the_child(tmp_path, monkeypatc
             marker_dir.mkdir(exist_ok=True)
             seen['marker'] = str(next(marker_dir.glob('canary_marker_*.txt')))
             return [{'info': {'role': 'assistant', 'providerID': 'new-provider', 'modelID': 'new-model'},
-                     'parts': [{'type': 'tool', 'tool': 'task'},
+                     'parts': [{'type': 'tool', 'tool': 'task', 'state': {'status': 'completed'}},
                                {'type': 'text', 'text': Path(seen['marker']).read_text()}]}]
         return {}
     monkeypatch.setattr(route, 'oc', fake_oc)
     evidence = route.canary({'opencode_cwd': str(tmp_path), 'opencode_project': str(tmp_path)}, 'new-provider/new-model',
                             'new-agent', ('new-provider', 'new-model'), marker_dir)
     assert evidence['passed'] is False and evidence['child_marker_read'] is False
+
+
+def test_canary_token_is_not_derivable_from_prompt_and_second_task_is_rejected(tmp_path, monkeypatch):
+    marker_dir = tmp_path / 'switches'
+    monkeypatch.setattr(route, 'opencode', lambda settings: ('http://synthetic', {}, str(tmp_path)))
+    monkeypatch.setattr(route.time, 'sleep', lambda seconds: None)
+    seen = {'polls': 0, 'prompts': [], 'replies': []}
+
+    def fake_oc(path, base, headers, project, data=None, method=None, timeout=20):
+        if path == '/session':
+            return {'id': 'parent'}
+        if path == '/permission':
+            return [{'id': 'p1', 'sessionID': 'parent', 'permission': 'task', 'patterns': []},
+                    {'id': 'p2', 'sessionID': 'parent', 'permission': 'task', 'patterns': []}]
+        if path.endswith('/reply'):
+            seen['replies'].append(data['reply'])
+            return {}
+        if path == '/session/parent/children':
+            return [{'id': 'child'}]
+        if path == '/session/child/message':
+            marker = next(marker_dir.glob('canary_marker_*.txt'))
+            seen['marker'], seen['content'] = marker, Path(marker).read_text().strip()
+            return [{'info': {'role': 'assistant', 'providerID': 'new-provider', 'modelID': 'new-model'},
+                     'parts': [{'type': 'tool', 'tool': 'read', 'state': {'status': 'completed',
+                              'input': {'filePath': str(marker)}}}]}]
+        if path == '/session/parent/message' and data is not None:
+            seen['prompts'].append(data['parts'][0]['text'])
+            return {}
+        if path == '/session/parent/message':
+            seen['polls'] += 1
+            marker = next(marker_dir.glob('canary_marker_*.txt'))
+            text = Path(marker).read_text() if seen['polls'] > 2 else 'still working'
+            return [{'info': {'role': 'assistant', 'providerID': 'new-provider', 'modelID': 'new-model'},
+                     'parts': [{'type': 'text', 'text': text}]}]
+        if path == '/session/parent/abort':
+            raise urllib.error.URLError('synthetic failure')
+        return {}
+    monkeypatch.setattr(route, 'oc', fake_oc)
+    evidence = route.canary({'opencode_cwd': str(tmp_path), 'opencode_project': str(tmp_path)}, 'new-provider/new-model',
+                            'new-agent', ('new-provider', 'new-model'), marker_dir)
+    marker, content = seen['marker'], seen['content']
+    assert content.startswith('FINAL_MODEL_CANARY_') and content not in seen['prompts'][0]
+    assert marker.name.removeprefix('canary_marker_').removesuffix('.txt') not in content
+    assert seen['replies'].count('once') == 1 and 'reject' in seen['replies']
+    assert evidence['passed'] is False and evidence['reason'] == '临时会话或权限处理未能确认清理'
+
+
+def test_rollback_dry_run_writes_nothing(tmp_path, monkeypatch):
+    config, root = _workspace(tmp_path)
+    _stub(monkeypatch)
+    monkeypatch.setattr(route, 'reload_api', lambda *args: {'accepted': True})
+    _session(root, 'a' * 24)
+    receipt = route.apply(config, 'new-provider/new-model', 'new-agent', migrate_live=True)[1]['receipt']
+    before = config.read_bytes(), (root / ('a' * 24) / 'config.json').read_bytes()
+    code, result = route.rollback(config, receipt, dry_run=True)
+    assert code == 0 and result['dry_run'] and result['restorable_sessions'] == ['a' * 24]
+    assert (config.read_bytes(), (root / ('a' * 24) / 'config.json').read_bytes()) == before
+    assert json.loads(Path(receipt).read_text())['rolled_back'] is False
