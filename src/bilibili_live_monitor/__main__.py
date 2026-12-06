@@ -12,6 +12,8 @@ from .audience_log import configure_parser as configure_audience_log
 from .audience_log import main as audience_log_main
 from .browser import Browser
 from .config import load_settings
+from .final_model_route import configure_parser as configure_final_model
+from .final_model_route import main as final_model_main
 from .gift_assets import configure_parser as configure_gift_assets
 from .gift_assets import main as gift_assets_main
 from .gift_render import configure_parser as configure_gift_render
@@ -68,7 +70,10 @@ def main():
     configure_hot_rank(commands)
     configure_anchor_profile(commands)
     configure_checkin(commands)
+    configure_final_model(commands)
     args = parser.parse_args()
+    if args.command == 'final-model':
+        return final_model_main(args)
     if args.command == 'audience-log':
         return audience_log_main(args)
     if args.command == 'checkin':
