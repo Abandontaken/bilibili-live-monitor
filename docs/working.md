@@ -2,8 +2,8 @@
 
 ## 终审路由切换 CLI
 
-- 新增 `bili-live final-model`（`show` / `set` / `schedule` / `rollback`），把切换 `session_workflow.final_model` 与 `final_subagent` 收成一个入口：用 `reload_plan` 预演服务端校验，核对目标 agent 或 CLI 分片后端的前置条件，默认跑一次父子 canary 核对总协调与分片的实际模型，再备份、原子写入并热加载；reload 未被接受时恢复原配置，预检或 canary 不通过时不改动配置。`--migrate-live` 只改写尚未提交终审且未冻结分片计划的场次 `config.json`，写入前复查场次状态；回执落在配置文件同目录的 `final_model_switches/`，`rollback` 据此恢复默认路由和仍符合条件的场次。
-- 验证：`pytest -q` 1623 项通过，`ruff check src tests` 通过。
+- 新增 `bili-live final-model`（`show` / `set` / `schedule` / `rollback`），把切换 `session_workflow.final_model` 与 `final_subagent` 收成一个入口。`set` 先用 `reload_plan` 预演服务端校验；预检对原生 agent 核对 OpenCode `/agent` 并默认跑一次父子 canary（只回复本次父子会话树的权限请求，核对父模型、子模型、`task` 次数和子任务对标记文件的读取），对两个 CLI 分片后端核对 Launcher、`finalize_parallel` 与对应 CLI。通过后写前复读配置、只合并两个路由键、备份、原子写入并热加载；reload 被拒绝、响应异常或房间集合不符时恢复原文件，结果未知时恢复后再 reload 一次对齐。`--migrate-live` 只改写尚未提交终审且未冻结分片计划的场次 `config.json`，先在回执登记写入意图再改写，目标为 CLI 分片后端而场次未启用并行时跳过。`rollback` 只接受属于同一份配置、尚未回滚且当前默认路由仍等于该次写入值的回执。迁移与 runner 之间没有共同锁，极小窗口内刚开始终审的场次保留原路由。
+- 验证：`pytest -q` 1632 项通过，`ruff check src tests` 通过。
 
 ## 主播画像与公会只读查询
 
