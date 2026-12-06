@@ -3,7 +3,8 @@
 ## 终审路由切换 CLI
 
 - 新增 `bili-live final-model`（`show` / `set` / `schedule` / `rollback`），把切换 `session_workflow.final_model` 与 `final_subagent` 收成一个入口。`set` 先用 `reload_plan` 预演服务端校验；预检对原生 agent 核对 OpenCode `/agent` 并默认跑一次父子 canary（只回复本次父子会话树的权限请求，只认目标 agent 的那次已完成 `task`，沿其子会话核对子模型与对标记文件的读取，并核对返回标记的父消息模型），对两个 CLI 分片后端核对 Launcher、`finalize_parallel` 与对应 CLI。通过后写前复读配置、只合并两个路由键、备份、原子写入并热加载；4xx 视为拒绝，其余未接受的结果都视为未知，一律先恢复原文件再记账，未知时再 reload 一次。`--migrate-live` 只改写已知进行中阶段、尚未提交终审且未冻结分片计划的场次 `config.json`，逐场先登记带原路由的写入意图、再复读改写并记完成，目标为 CLI 分片后端而该场未启用并行时跳过。`rollback` 只接受属于同一份配置、尚未回滚且当前默认路由仍等于该次写入值的回执（默认路由已恢复的中断回滚可续跑），进度记在 `rollback.json`。迁移与 runner 之间没有共同锁，runner 在同一轮内已开始提交终审的场次继续用它提交时的路由。
-- 验证：`pytest -q` 1637 项通过，`ruff check src tests` 通过。
+- 验证：`pytest -q` 1639 项通过，`ruff check src tests` 通过。
+- 跟进修正：真实 OpenCode 上删除父会话会级联删除子会话，随后再删子会话返回 404；canary 清理把这种 404 视为已清理，不再因此误判未通过。`show` 只列出未收尾场次，已完成与 attention 场次只给出数量。
 
 ## 主播画像与公会只读查询
 

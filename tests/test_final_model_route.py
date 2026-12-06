@@ -443,3 +443,41 @@ def test_rollback_resumes_when_default_restored_before_progress_was_recorded(tmp
     code, result = route.rollback(config, receipt)
     assert code == 0 and result['reload'] == {'accepted': True, 'resumed': True}
     assert json.loads((root / ('a' * 24) / 'config.json').read_text())['final_subagent'] == OLD['final_subagent']
+
+
+def _canary_fixture(tmp_path, monkeypatch, delete_error=None):
+    marker_dir = tmp_path / 'switches'
+    monkeypatch.setattr(route, 'opencode', lambda settings: ('http://synthetic', {}, str(tmp_path)))
+    monkeypatch.setattr(route.time, 'sleep', lambda seconds: None)
+
+    def fake_oc(path, base, headers, project, data=None, method=None, timeout=20):
+        if path == '/session':
+            return {'id': 'parent'}
+        if path == '/permission':
+            return []
+        if method == 'DELETE' and path == '/session/child' and delete_error:
+            raise urllib.error.HTTPError(path, delete_error, 'synthetic', {}, io.BytesIO(b''))
+        if path == '/session/parent/children':
+            return [{'id': 'child'}]
+        if path == '/session/child/message':
+            marker = next(marker_dir.glob('canary_marker_*.txt'))
+            return [{'info': {'role': 'assistant', 'providerID': 'new-provider', 'modelID': 'new-model'},
+                     'parts': [{'type': 'tool', 'tool': 'read', 'state': {'status': 'completed',
+                              'input': {'filePath': str(marker)}}}]}]
+        if path == '/session/parent/message' and data is None:
+            marker = next(marker_dir.glob('canary_marker_*.txt'))
+            return [{'info': {'role': 'assistant', 'providerID': 'new-provider', 'modelID': 'new-model'},
+                     'parts': [{'type': 'tool', 'tool': 'task', 'state': {'status': 'completed',
+                              'input': {'subagent_type': 'new-agent'}, 'metadata': {'sessionId': 'child'}}},
+                              {'type': 'text', 'text': marker.read_text()}]}]
+        return {}
+    monkeypatch.setattr(route, 'oc', fake_oc)
+    return route.canary({'opencode_cwd': str(tmp_path), 'opencode_project': str(tmp_path)}, 'new-provider/new-model',
+                        'new-agent', ('new-provider', 'new-model'), marker_dir)
+
+
+@pytest.mark.parametrize('status, expected', [(404, True), (500, False)])
+def test_canary_treats_an_already_deleted_child_as_cleaned_up(tmp_path, monkeypatch, status, expected):
+    evidence = _canary_fixture(tmp_path, monkeypatch, delete_error=status)
+    assert evidence['passed'] is expected
+    assert ('cleanup_errors' in evidence) is (status == 500)
