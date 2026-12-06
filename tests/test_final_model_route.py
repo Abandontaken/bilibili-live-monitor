@@ -428,3 +428,18 @@ def test_rollback_resumes_after_default_route_was_already_restored(tmp_path, mon
     assert code == 0 and result['reload'].get('resumed') and result['restored_sessions'] == ['a' * 24, 'b' * 24]
     assert all(json.loads((root / (key * 24) / 'config.json').read_text())['final_subagent'] == OLD['final_subagent']
                for key in ('a', 'b'))
+
+
+def test_rollback_resumes_when_default_restored_before_progress_was_recorded(tmp_path, monkeypatch):
+    config, root = _workspace(tmp_path)
+    _stub(monkeypatch)
+    monkeypatch.setattr(route, 'reload_api', lambda *args: {'accepted': True})
+    _session(root, 'a' * 24)
+    receipt = Path(route.apply(config, 'new-provider/new-model', 'new-agent', migrate_live=True)[1]['receipt'])
+    settings = json.loads(config.read_text())
+    settings['session_workflow'].update(OLD)
+    config.write_text(json.dumps(settings))
+    assert not receipt.with_name('rollback.json').exists()
+    code, result = route.rollback(config, receipt)
+    assert code == 0 and result['reload'] == {'accepted': True, 'resumed': True}
+    assert json.loads((root / ('a' * 24) / 'config.json').read_text())['final_subagent'] == OLD['final_subagent']

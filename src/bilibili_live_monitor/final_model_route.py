@@ -569,7 +569,8 @@ def rollback(config_path, receipt_path=None, *, dry_run=False):
     settings = config['session_workflow']
     progress_path = receipt_path.with_name('rollback.json')
     progress = read_json(progress_path) if progress_path.exists() else {}
-    resumed = bool(progress.get('defaults_restored')) and route_of(settings) == tuple(before.values())
+    # 默认路由已经等于回滚前的值，说明默认路由这一步已经完成（即使进度文件还没来得及写）。
+    resumed = route_of(settings) == tuple(before.values()) != after
     if not resumed and route_of(settings) != after:
         return 1, {'rolled_back': False, 'reason': '当前默认路由已不是该回执写入的路由，未做任何改动'}
     root = receipt.get('workspace_root') or settings['workspace_root']
