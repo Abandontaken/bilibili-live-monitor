@@ -259,19 +259,29 @@ def canary(settings, model, subagent, expected_child, directory):
         if pool:
             pool.shutdown(wait=False)
         if sid:
+            def cleanup_error(step, error):
+                detail = f'HTTP {error.code}' if isinstance(error, urllib.error.HTTPError) else type(error).__name__
+                evidence.setdefault('cleanup_errors', []).append(f'{step}: {detail}')
+
             try:
                 oc(f'/session/{sid}/abort', base, headers, project, {}, timeout=15)
             except Exception as error:
-                evidence.setdefault('cleanup_errors', []).append(f'abort: {type(error).__name__}')
+                cleanup_error('abort', error)
+            targets = dict.fromkeys(child['id'] for child in children)
             try:
-                children = oc(f'/session/{sid}/children', base, headers, project, timeout=10)
+                targets.update(dict.fromkeys(child['id'] for child in oc(
+                    f'/session/{sid}/children', base, headers, project, timeout=10)))
             except Exception as error:
-                evidence.setdefault('cleanup_errors', []).append(f'children: {type(error).__name__}')
-            for target in [sid] + [child['id'] for child in children]:
+                cleanup_error('children', error)
+            for target in (sid, *targets):
                 try:
                     oc(f'/session/{target}', base, headers, project, method='DELETE', timeout=15)
+                except urllib.error.HTTPError as error:
+                    # 删除父会话会级联删除子会话，随后再删子会话得到 404，同样说明它已经不存在。
+                    if error.code != 404:
+                        cleanup_error(target, error)
                 except Exception as error:
-                    evidence.setdefault('cleanup_errors', []).append(f'{target}: {type(error).__name__}')
+                    cleanup_error(target, error)
         for leftover in directory.glob(f'{marker.name}.tmp.*') if marker else []:
             leftover.unlink(missing_ok=True)
         if marker:
@@ -409,7 +419,8 @@ def show(config_path):
     rows = scan_sessions(settings['workspace_root'], {key: settings.get(key) for key in ROUTE_KEYS})
     counts = {}
     for row in rows:
-        counts.setdefault('|'.join(str(value) for value in (row['stage'], *route_of(row))), []).append(row['key'])
+        if row['stage'] not in ('completed', 'attention'):
+            counts.setdefault('|'.join(str(value) for value in (row['stage'], *route_of(row))), []).append(row['key'])
     try:
         pending = [{'id': j.get('id'), 'run_at': j.get('run_at'), 'label': j.get('label')} for j in http(
             settings.get('launcher', DEFAULT_LAUNCHER).rstrip('/')
@@ -420,7 +431,8 @@ def show(config_path):
     latest = read_json(pointer) if pointer.exists() else None
     return {'config': str(config_path), 'api': settings.get('api'), 'on_disk': True,
             'defaults': {key: settings.get(key) for key in (*ROUTE_KEYS, 'final_concurrency', 'finalize_parallel')},
-            'sessions_by_stage_and_route': {key: {'count': len(keys), 'keys': keys} for key, keys in sorted(counts.items())},
+            'unfinished_sessions': {key: {'count': len(keys), 'keys': keys} for key, keys in sorted(counts.items())},
+            'finished_sessions': sum(1 for row in rows if row['stage'] in ('completed', 'attention')),
             'pending_switch_jobs': pending,
             'latest_set_receipt': latest and {key: latest.get(key) for key in ('model', 'subagent', 'at', 'rolled_back')}}
 
