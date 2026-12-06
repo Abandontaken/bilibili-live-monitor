@@ -19,6 +19,8 @@ description: 在Apple Silicon Mac运行B站常驻录制平台，通过AI控制�
 
 需要查询 B 站限时热门榜、读取结榜倒计时或发现高分候选房时，见[限时热门榜](hot-rank.md)。`bili-live hot-rank` 只匿名查询一次并输出 JSON。
 
+需要免登录只读查询单个 B 站主播的基础画像（粉丝、投稿、粉丝团、大航海、直播分区）以及 LAPLACE 公会归属和可选历史曲线时，见[主播画像与公会查询](anchor-profile.md)。`bili-live anchor-profile` 不启动 Chrome、不修改采集或数仓，遇第三方边缘质询立即熔断并保留 B 站官方字段。
+
 已准备的双人PK视频需要补比分、倒计时与连线状态时，见[离线PK条回放](pk-bar.md)，使用 `pk-bar plan/render/verify`，不修改采集器。
 
 PK录屏花屏、视频剪辑读取及压缩前的参数检查见[PK编码参数感知的离线读取](media-codec.md)。先准备实际媒体输入，再剪辑/压缩；原片只读，恢复副本不重编码。

@@ -78,15 +78,25 @@ def execution_error(error):
 
 
 def decode_error(error):
-    if execution_error(error):
+    if error.returncode < 0 or execution_error(error):
         return False
     stderr = getattr(error, 'stderr', b'') or b''
     text = (stderr.decode(errors='replace') if isinstance(stderr, bytes) else str(stderr)).lower()
     return any(marker in text for marker in (
         'corrupt decoded frame', 'error while decoding', 'invalid data found when processing input',
+        'input buffer exhausted before end element found',
         'invalid nal unit', 'moov atom not found', 'error parsing nal unit', 'co located pocs unavailable',
         'non-existing pps', 'decode_slice_header error', 'reference picture missing',
         'left block unavailable', 'cabac decode', 'concealing', 'mmco: unref short failure'))
+
+
+def transcode_input_decode_error(error):
+    """转码混有输入、滤镜和输出日志；仅接受明确的输入解码器损坏证据。"""
+    if not decode_error(error):
+        return False
+    stderr = error.stderr or b''
+    text = stderr.decode(errors='replace') if isinstance(stderr, bytes) else str(stderr)
+    return any('[dec:' in line and 'corrupt decoded frame' in line for line in text.lower().splitlines())
 
 
 def check_saving(info, source_size, audio):

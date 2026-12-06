@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -44,6 +45,41 @@ def accepted(source, row):
 def args(root, action='plan', **kwargs):
     return argparse.Namespace(action=action, sessions_root=root, session=[], max_files=1,
                               execute=False, permanent=False, **kwargs)
+
+
+def test_frame_probe_retains_aac_decode_corruption(monkeypatch, tmp_path):
+    monkeypatch.setattr(archive, 'command', lambda *_: SimpleNamespace(
+        stderr=b'[aac @ 0x01] Input buffer exhausted before END element found\n', stdout=b'{}'))
+    with pytest.raises(archive.ArchiveSkip) as skipped:
+        archive.probe(tmp_path / 'input.mkv', frames=True)
+    assert skipped.value.reason == 'source_decode_error'
+    assert skipped.value.warning
+
+
+@pytest.mark.parametrize('returncode,stderr,expected', [
+    (183, b'[vist#0:0/h264] [dec:h264 @ 0x01] corrupt decoded frame', 'skipped'),
+    (183, b'[dec:h264] corrupt decoded frame\nNo space left on device', 'failed'),
+    (183, b'[out#0/mp4] Invalid data found when processing input', 'failed'),
+    (1, b'[hevc_videotoolbox] Error while opening encoder', 'failed'),
+    (-9, b'[dec:h264] corrupt decoded frame', 'failed'),
+])
+def test_daily_retention_requires_input_damage(tmp_path, monkeypatch, returncode, stderr, expected):
+    root, source, _ = fixture(tmp_path)
+    item = archive.inventory(root)[0]
+
+    def failing_command(*_args, **_kwargs):
+        raise subprocess.CalledProcessError(returncode, 'ffmpeg', stderr=stderr)
+
+    monkeypatch.setattr(archive, 'command', failing_command)
+    monkeypatch.setattr(archive, '_encode', lambda *_args, **_kwargs: archive.transcode(['ffmpeg']))
+    result = archive_daily.process(item, (), trash_originals=True)
+    assert result['status'] == expected
+    assert source.read_bytes() == b'original video'
+    assert not media.receipt_path(source).exists()
+    assert archive.skip_path(source).exists() == (expected == 'skipped')
+    if expected == 'skipped':
+        assert result['warning']
+        assert archive.inventory(root)[0]['reason'] == 'source_decode_error'
 
 
 def snapshot(root):

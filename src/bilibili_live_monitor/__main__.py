@@ -6,6 +6,8 @@ import sys
 
 from .activity import configure_parser as configure_activity
 from .activity import main as activity_main
+from .anchor_profile import configure_parser as configure_anchor_profile
+from .anchor_profile import main as anchor_profile_main
 from .audience_log import configure_parser as configure_audience_log
 from .audience_log import main as audience_log_main
 from .browser import Browser
@@ -64,6 +66,7 @@ def main():
     configure_warehouse(commands)
     configure_room_discovery(commands)
     configure_hot_rank(commands)
+    configure_anchor_profile(commands)
     configure_checkin(commands)
     args = parser.parse_args()
     if args.command == 'audience-log':
@@ -74,6 +77,8 @@ def main():
         return room_discovery_main(args)
     if args.command == 'hot-rank':
         return hot_rank_main(args)
+    if args.command == 'anchor-profile':
+        return anchor_profile_main(args)
     if args.command == 'warehouse':
         return warehouse_main(args)
     if args.command == 'pk-bar':
