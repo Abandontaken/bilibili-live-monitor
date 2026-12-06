@@ -223,7 +223,8 @@ def test_schedule_persists_command_with_explicit_source(tmp_path, monkeypatch):
     assert payload['cwd'] == str(Path(route.__file__).resolve().parents[2])
     assert payload['env'] == {'PYTHONPATH': str(Path(route.__file__).resolve().parents[1])}
     assert payload['misfire_policy'] == 'run_immediately' and payload['diagnose_on_failure'] is False
-    assert payload['label'].startswith('bilibili_final_model_new-agent_21000101T0000')
+    local = route.datetime.fromisoformat('2100-01-01T00:00:00-08:00').astimezone()
+    assert payload['label'] == f'bilibili_final_model_new-agent_{local:%Y%m%dT%H%M}'
     assert route.schedule(config, 'new-provider/new-model', 'new-agent', '2100-01-01T00:00:00-08:00',
                           migrate_live=True, dry_run=True)[1]['payload'] == payload
     assert len(payloads) == 1
