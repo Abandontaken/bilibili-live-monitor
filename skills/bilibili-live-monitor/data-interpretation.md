@@ -8,7 +8,7 @@
 
 | 查询目标 | 优先读取的数据库 | 原因与边界 |
 |---|---|---|
-| 跨房观众身份消解、串门重合度、付费去重人数 | `live_warehouse.sqlite3` | `v_resolved_events` 已晚绑定明文 UID、连击无盐 MD5、唯一自定义头像 SHA1、匿名弹幕 CRC32+首字及榜单跳变推断，自动去重成对广播。 |
+| 跨房观众身份消解、串门重合度、付费去重人数 | `live_warehouse.sqlite3` | `v_resolved_events` 已晚绑定明文 UID、连击无盐 MD5、唯一自定义头像 SHA1、打码弹幕 CRC32+首字及榜单跳变推断，自动去重成对广播。 |
 | 单笔付费前后语音/歌曲归因、同屏在线与 PK/连麦上下文 | `live_warehouse.sqlite3` | `fact_transcripts`（优先采用终审修订文本）、`fact_room_metrics` 与 `fact_cohost_intervals` 已按统一秒级时间戳落表并建立复合索引。 |
 | 大/中/小 R 全站氪金分层、纵向养成轨迹、沉默大哥对照 | `live_warehouse.sqlite3` | `dim_users.max_wealth_level` 与 `fact_session_presence` 已完成跨场荣耀等级与人×场次行为聚合。 |
 | 尚未下播收尾（未达 `completed`）的实时场次监控 | `monitor.sqlite3` | 数仓默认仅摄取已完成收尾的场次；直播进行中的实时弹幕与流式 ASR 需读取源库 `timeline` 与 `segments`。 |
@@ -50,7 +50,7 @@
   - `info[0][7]`：发送者 UID 的无盐 `CRC32` 8 位十六进制字符串（神秘人时为 `'00000000'`）。
   - `info[0][15]`：扩展字典（或 JSON 字符串），`user.base.face`（或同层 `extra` JSON 内的 `user.base.face`）在未登录采集下约 98.6% 携带未脱敏真实头像 URL；`user.base.is_mystery` 标识神秘人。
   - `info[1]`：弹幕文本内容。
-  - `info[2]`：`[uid, uname, ...]`；未登录态下 `info[2][0]` 为 `0`，`info[2][1]` 为保留首字的打码昵称（如 `'星***'`）。
+  - `info[2]`：`[uid, uname, ...]`；未登录态下 `info[2][0]` 为 `0`，`info[2][1]` 为保留首字的打码昵称（如 `'星***'`）。打码来自采集连接未登录，观众没有选择匿名；登录态下同一字段携带完整 UID 与昵称。
   - `info[3]`：粉丝牌数组 `[medal_level, medal_name, anchor_uname, anchor_roomid, ..., guard_level(下标10), is_lighted(下标11), anchor_ruid(下标12)]`；未佩戴或遭本房过滤时为空数组 `[]`。
   - `info[4]`：`[ul_level, ...]` 用户全站经验等级 `UL`。
   - `info[7]`：本房大航海等级（`0`/`1`/`2`/`3`）。

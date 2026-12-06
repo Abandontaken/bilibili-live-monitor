@@ -5,9 +5,12 @@ import sys
 import pytest
 
 from bilibili_live_monitor import warehouse_remote_backfill as backfill
+from bilibili_live_monitor.activity_summary import summarize_gifters
+from bilibili_live_monitor.gift_identity_overrides import OVERRIDE_FILE
+from bilibili_live_monitor.time_utils import epoch
 
 
-def test_public_backfill_uses_native_same_session_gift_name_not_old_page_or_global_name():
+def test_backfill_publishes_merged_names_including_names_known_from_other_sessions():
     old = [('gift', 't1', {'author': 'Visible Here', 'gift': {'sender_uid': '11'}}),
            ('gift', 't2', {'author': 'V***', 'identity_status': 'unresolved', 'gift': {}}),
            ('gift', 't3', {'author': 'V***', 'identity_status': 'unresolved', 'gift': {}}),
@@ -16,12 +19,131 @@ def test_public_backfill_uses_native_same_session_gift_name_not_old_page_or_glob
     resolved = [old[0], ('gift', 't2', {'author': 'Global Name', 'sender_uid': '11', 'identity_status': 'uid'}),
                 ('gift', 't3', {'author': 'Visible Here', 'sender_uid': '22', 'identity_status': 'uid'}),
                 ('gift', 't4', {'author': 'Global Name', 'sender_uid': '11', 'identity_status': 'uid'}), old[4]]
-    names = backfill._native_gift_names({'items': old})
-    merged = backfill._private_identity_source({'items': old}, {'items': resolved})
-    result = backfill._public_gift_source(merged, names)
+    result = backfill._merged_gift_source({'items': old}, {'items': resolved})
     assert [item['author'] for _, _, item in result['items']] == [
-        'Visible Here', 'Visible Here', '已识别观众', '神秘人', 'Chat Only',
+        'Visible Here', 'Global Name', 'Visible Here', '神秘人', 'Chat Only',
     ]
+    assert [item.get('sender_uid') for _, _, item in result['items']] == [None, '11', '22', None, '22']
+    assert old[1][2]['author'] == 'V***' and 'sender_uid' not in old[1][2]
+
+
+def _published_session(tmp_path, monkeypatch, source, resolved):
+    start, end = '2026-01-01T00:00:00+00:00', '2026-01-01T01:00:00+00:00'
+    cfg = {'workspace': str(tmp_path), 'room_id': '1', 'start_utc': start, 'database': str(tmp_path / 'source.db'),
+           'local_only': False, 'remote': 'host:/archive/', 'url': 'https://example.test/archive/'}
+    (tmp_path / 'config.json').write_text(json.dumps(cfg))
+    (tmp_path / 'workflow.json').write_text('{"stage":"completed"}')
+    public = tmp_path / 'public'
+    public.mkdir()
+    (public / 'index.html').write_text('<section id="gift-summary">Old</section>')
+    (public / 'snapshot.json').write_text(json.dumps({'session_start': start, 'updated_at': end,
+                                                      'gift_summary': summarize_gifters(source),
+                                                      'activity_summary': []}))
+    monkeypatch.setattr(backfill, 'load_config', lambda _: cfg)
+    monkeypatch.setattr(backfill, 'source_at_cutoff', lambda _: ({}, epoch(end), source))
+    monkeypatch.setattr(backfill, 'overlay_session_gift_identities', lambda *_args, **_kw: (resolved, {}))
+    monkeypatch.setattr(backfill, '_load_blind_box_assignments', lambda *args: {})
+    monkeypatch.setattr(backfill, 'verify_snapshot', lambda *args, **kw: {'valid': True})
+    publications = []
+    fallbacks = []
+
+    def capture(_cfg, _workflow, pending, transaction):
+        publications.append(transaction['files'])
+        pending.unlink()
+
+    monkeypatch.setattr(backfill, '_apply', capture)
+
+    def run(execute=True):
+        return backfill._session(tmp_path, tmp_path / 'warehouse.db', lambda: ({}, {}, {}), execute,
+                                 (cfg['remote'], cfg['url']), fallbacks)
+
+    return run, publications, fallbacks
+
+
+def test_published_page_and_snapshot_carry_the_same_merged_names(tmp_path, monkeypatch):
+    gift = {'room_id': '1', 'gift': {'event_type': 'SEND_GIFT', 'event_id': 'example', 'batch_index': 0,
+                                     'num': 1, 'price': 1000, 'coin_type': 'gold'}}
+    source = {'items': [('gift', '2026-01-01T01:00:00+00:00', {**gift, 'author': 'A***', 'identity_status': 'unresolved'})]}
+    resolved = {'items': [('gift', '2026-01-01T01:00:00+00:00',
+                           {**gift, 'author': 'Known Elsewhere', 'sender_uid': '11', 'identity_status': 'uid'})]}
+    run, publications, _ = _published_session(tmp_path, monkeypatch, source, resolved)
+    assert run() == 'published'
+    page = publications[0]['index.html']
+    assert 'Known Elsewhere' in page and '已识别观众' not in page and 'A***' not in page
+    rows = json.loads(publications[0]['snapshot.json'])['gift_summary']
+    assert [row['name'] for row in rows] == ['Known Elsewhere'] and rows[0]['value_yuan'] == 1
+    assert not (tmp_path / 'gift_identity_summary.json').exists()
+    (tmp_path / 'public/index.html').write_text(page)
+    (tmp_path / 'public/snapshot.json').write_text(publications[0]['snapshot.json'])
+    assert run() == 'unchanged' and len(publications) == 1
+
+
+def test_candidates_staged_under_the_old_name_rule_are_not_resumed(tmp_path, monkeypatch):
+    source = resolved = {'items': []}
+    run, _, _ = _published_session(tmp_path, monkeypatch, source, resolved)
+    pending = tmp_path / 'identity_remote_pending.json'
+    pending.write_text(json.dumps({'identity_projection': 1}))
+    assert run() == 'skipped_legacy_pending'
+    pending.write_text(json.dumps({'identity_projection': backfill.IDENTITY_PROJECTION, 'override_hash': None}))
+    assert run(execute=False) == 'pending_publication' and pending.exists()
+    (tmp_path / OVERRIDE_FILE).write_text('{}')
+    assert run(execute=False) == 'skipped_override_changed' and pending.exists()
+
+
+def test_interrupted_candidate_is_not_published_after_the_override_file_changes(tmp_path, monkeypatch):
+    start, end = '2026-01-01T00:00:00+00:00', '2026-01-01T01:00:00+00:00'
+    gift = {'room_id': '1', 'author': 'A***', 'identity_status': 'unresolved',
+            'gift': {'event_type': 'SEND_GIFT', 'event_id': 'example', 'batch_index': 0,
+                     'num': 1, 'price': 1000, 'coin_type': 'gold'}}
+    item = ('gift', end, gift)
+    found = ('gift', end, {**gift, 'author': 'Known', 'sender_uid': '11', 'identity_status': 'uid'})
+    run, _, fallbacks = _published_session(tmp_path, monkeypatch, {'items': [item]}, {'items': [found]})
+    attempts = []
+
+    def apply(_cfg, _workflow, pending, transaction):
+        attempts.append(transaction['files'])
+        if len(attempts) == 1:
+            raise OSError('interrupted')
+        pending.unlink()
+
+    monkeypatch.setattr(backfill, '_apply', apply)
+    override = tmp_path / OVERRIDE_FILE
+    override.write_text('{}')
+    pending = tmp_path / 'identity_remote_pending.json'
+    with pytest.raises(OSError):
+        run()
+    assert pending.is_file() and len(attempts) == 1 and 'Known' in attempts[0]['index.html']
+    assert fallbacks == [{'session': tmp_path.name, 'reason': 'invalid_override'}]
+    override.write_text(json.dumps({
+        'schema_version': 1, 'room_id': '1', 'session_start': start, 'cutoff': end,
+        'assignments': [{'uid': '11', 'name': 'Manual Name', 'transactions': [['example', 0]]}]}))
+    assert run() == 'skipped_override_changed' and len(attempts) == 1
+    pending.unlink()
+    assert run() == 'published' and 'Manual Name' in attempts[1]['index.html']
+
+
+def test_resumed_candidate_reports_the_automatic_fallback_again(tmp_path, monkeypatch):
+    end = '2026-01-01T01:00:00+00:00'
+    gift = {'room_id': '1', 'author': 'A***', 'identity_status': 'unresolved',
+            'gift': {'event_type': 'SEND_GIFT', 'event_id': 'example', 'batch_index': 0,
+                     'num': 1, 'price': 1000, 'coin_type': 'gold'}}
+    item = ('gift', end, gift)
+    found = ('gift', end, {**gift, 'author': 'Known', 'sender_uid': '11', 'identity_status': 'uid'})
+    run, _, fallbacks = _published_session(tmp_path, monkeypatch, {'items': [item]}, {'items': [found]})
+    (tmp_path / OVERRIDE_FILE).write_text('{}')
+    attempts = []
+
+    def apply(_cfg, _workflow, pending, transaction):
+        attempts.append(transaction['files'])
+        if len(attempts) == 1:
+            raise OSError('interrupted')
+        pending.unlink()
+
+    monkeypatch.setattr(backfill, '_apply', apply)
+    with pytest.raises(OSError):
+        run()
+    assert run() == 'published' and attempts[0] == attempts[1]
+    assert fallbacks == [{'session': tmp_path.name, 'reason': 'invalid_override'}] * 2
 
 
 def test_partial_upload_retries_without_overwriting_unrelated_remote(tmp_path, monkeypatch):
