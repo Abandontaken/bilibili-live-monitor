@@ -122,6 +122,30 @@ def test_interrupted_candidate_is_not_published_after_the_override_file_changes(
     assert run() == 'published' and 'Manual Name' in attempts[1]['index.html']
 
 
+def test_resumed_candidate_reports_the_automatic_fallback_again(tmp_path, monkeypatch):
+    end = '2026-01-01T01:00:00+00:00'
+    gift = {'room_id': '1', 'author': 'A***', 'identity_status': 'unresolved',
+            'gift': {'event_type': 'SEND_GIFT', 'event_id': 'example', 'batch_index': 0,
+                     'num': 1, 'price': 1000, 'coin_type': 'gold'}}
+    item = ('gift', end, gift)
+    found = ('gift', end, {**gift, 'author': 'Known', 'sender_uid': '11', 'identity_status': 'uid'})
+    run, _, fallbacks = _published_session(tmp_path, monkeypatch, {'items': [item]}, {'items': [found]})
+    (tmp_path / OVERRIDE_FILE).write_text('{}')
+    attempts = []
+
+    def apply(_cfg, _workflow, pending, transaction):
+        attempts.append(transaction['files'])
+        if len(attempts) == 1:
+            raise OSError('interrupted')
+        pending.unlink()
+
+    monkeypatch.setattr(backfill, '_apply', apply)
+    with pytest.raises(OSError):
+        run()
+    assert run() == 'published' and attempts[0] == attempts[1]
+    assert fallbacks == [{'session': tmp_path.name, 'reason': 'invalid_override'}] * 2
+
+
 def test_partial_upload_retries_without_overwriting_unrelated_remote(tmp_path, monkeypatch):
     cfg_path = tmp_path / 'config.json'
     cfg_path.write_text('{}')

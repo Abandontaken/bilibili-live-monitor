@@ -284,6 +284,8 @@ def _session(workspace, warehouse, dictionary, execute, target, fallbacks=None):
                 return 'skipped_legacy_pending'
             if transaction.get('override_hash') != _override_fingerprint(workspace):
                 return 'skipped_override_changed'
+            if transaction.get('override_fallback'):
+                fallbacks.append({'session': workspace.name, 'reason': 'invalid_override'})
             if not execute:
                 return 'pending_publication'
             _apply(config, workflow, pending, transaction)
@@ -299,10 +301,12 @@ def _session(workspace, warehouse, dictionary, execute, target, fallbacks=None):
         # 公开页与私网页渲染同一份合并结果：昵称取自数仓，不再按场次筛名字。
         override_hash = _override_fingerprint(workspace)
         merged = _merged_gift_source(source, resolved)
+        override_fallback = False
         try:
             merged = apply_gift_identity_overrides(merged, config, cutoff)
         except (OSError, KeyError, TypeError, ValueError):
             logging.getLogger(__name__).warning('人工归属未能应用，按自动归属继续：%s', workspace.name)
+            override_fallback = True
             fallbacks.append({'session': workspace.name, 'reason': 'invalid_override'})
         gifts, activity = _recompute_summaries(snapshot, merged, cutoff)
         for key in ('gift_count', 'gift_count_unknown', 'value_yuan', 'amount_unknown'):
@@ -328,7 +332,7 @@ def _session(workspace, warehouse, dictionary, execute, target, fallbacks=None):
                  'snapshot.json': json.dumps({**snapshot, 'gift_summary': gifts, 'activity_summary': activity},
                                              ensure_ascii=False, separators=(',', ':'))}
         transaction = {'identity_projection': IDENTITY_PROJECTION, 'target': [config['remote'], config['url']],
-                       'override_hash': override_hash,
+                       'override_hash': override_hash, 'override_fallback': override_fallback,
                        'before': before, 'files': files,
                        'config_hash': _hash(cfg_path.read_bytes())}
         with tempfile.TemporaryDirectory(dir=workspace) as directory:
