@@ -259,17 +259,29 @@ def canary(settings, model, subagent, expected_child, directory):
         if pool:
             pool.shutdown(wait=False)
         if sid:
-            for path, payload in (f'/session/{sid}/abort', {}), *[(f'/session/{target}', None) for target in
-                                                                    [sid] + [child['id'] for child in children]]:
+            def cleanup_error(step, error):
+                detail = f'HTTP {error.code}' if isinstance(error, urllib.error.HTTPError) else type(error).__name__
+                evidence.setdefault('cleanup_errors', []).append(f'{step}: {detail}')
+
+            try:
+                oc(f'/session/{sid}/abort', base, headers, project, {}, timeout=15)
+            except Exception as error:
+                cleanup_error('abort', error)
+            targets = dict.fromkeys(child['id'] for child in children)
+            try:
+                targets.update(dict.fromkeys(child['id'] for child in oc(
+                    f'/session/{sid}/children', base, headers, project, timeout=10)))
+            except Exception as error:
+                cleanup_error('children', error)
+            for target in (sid, *targets):
                 try:
-                    oc(path, base, headers, project, payload, method=None if payload is not None else 'DELETE',
-                       timeout=15)
+                    oc(f'/session/{target}', base, headers, project, method='DELETE', timeout=15)
                 except urllib.error.HTTPError as error:
                     # 删除父会话会级联删除子会话，随后再删子会话得到 404，同样说明它已经不存在。
                     if error.code != 404:
-                        evidence.setdefault('cleanup_errors', []).append(f'{path}: HTTP {error.code}')
+                        cleanup_error(target, error)
                 except Exception as error:
-                    evidence.setdefault('cleanup_errors', []).append(f'{path}: {type(error).__name__}')
+                    cleanup_error(target, error)
         for leftover in directory.glob(f'{marker.name}.tmp.*') if marker else []:
             leftover.unlink(missing_ok=True)
         if marker:
