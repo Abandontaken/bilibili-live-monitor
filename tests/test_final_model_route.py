@@ -271,7 +271,8 @@ def test_canary_only_handles_own_session_tree_and_binds_marker_read(tmp_path, mo
             seen['polls'] = seen.get('polls', 0) + 1
             text = Path(seen['marker']).read_text() if seen['polls'] > 1 else 'still working'
             return [{'info': {'role': 'assistant', 'providerID': 'new-provider', 'modelID': 'new-model'},
-                     'parts': [{'type': 'tool', 'tool': 'task', 'state': {'status': 'completed'}},
+                     'parts': [{'type': 'tool', 'tool': 'task', 'state': {'status': 'completed',
+                              'input': {'subagent_type': 'new-agent'}, 'metadata': {'sessionId': 'child'}}},
                                {'type': 'text', 'text': text}]}]
         return {}
     monkeypatch.setattr(route, 'oc', fake_oc)
@@ -305,7 +306,8 @@ def test_canary_fails_when_marker_was_not_read_by_the_child(tmp_path, monkeypatc
             marker_dir.mkdir(exist_ok=True)
             seen['marker'] = str(next(marker_dir.glob('canary_marker_*.txt')))
             return [{'info': {'role': 'assistant', 'providerID': 'new-provider', 'modelID': 'new-model'},
-                     'parts': [{'type': 'tool', 'tool': 'task', 'state': {'status': 'completed'}},
+                     'parts': [{'type': 'tool', 'tool': 'task', 'state': {'status': 'completed',
+                              'input': {'subagent_type': 'new-agent'}, 'metadata': {'sessionId': 'child'}}},
                                {'type': 'text', 'text': Path(seen['marker']).read_text()}]}]
         return {}
     monkeypatch.setattr(route, 'oc', fake_oc)
@@ -345,7 +347,9 @@ def test_canary_token_is_not_derivable_from_prompt_and_second_task_is_rejected(t
             marker = next(marker_dir.glob('canary_marker_*.txt'))
             text = Path(marker).read_text() if seen['polls'] > 2 else 'still working'
             return [{'info': {'role': 'assistant', 'providerID': 'new-provider', 'modelID': 'new-model'},
-                     'parts': [{'type': 'text', 'text': text}]}]
+                     'parts': [{'type': 'tool', 'tool': 'task', 'state': {'status': 'completed',
+                              'input': {'subagent_type': 'new-agent'}, 'metadata': {'sessionId': 'child'}}},
+                              {'type': 'text', 'text': text}]}]
         if path == '/session/parent/abort':
             raise urllib.error.URLError('synthetic failure')
         return {}
@@ -370,3 +374,56 @@ def test_rollback_dry_run_writes_nothing(tmp_path, monkeypatch):
     assert code == 0 and result['dry_run'] and result['restorable_sessions'] == ['a' * 24]
     assert (config.read_bytes(), (root / ('a' * 24) / 'config.json').read_bytes()) == before
     assert json.loads(Path(receipt).read_text())['rolled_back'] is False
+
+
+def test_canary_fails_when_completed_task_targets_another_agent(tmp_path, monkeypatch):
+    marker_dir = tmp_path / 'switches'
+    monkeypatch.setattr(route, 'opencode', lambda settings: ('http://synthetic', {}, str(tmp_path)))
+    monkeypatch.setattr(route.time, 'sleep', lambda seconds: None)
+
+    def fake_oc(path, base, headers, project, data=None, method=None, timeout=20):
+        if path == '/session':
+            return {'id': 'parent'}
+        if path == '/permission':
+            return []
+        if path == '/session/parent/children':
+            return [{'id': 'child'}]
+        if path == '/session/child/message':
+            marker = next(marker_dir.glob('canary_marker_*.txt'))
+            return [{'info': {'role': 'assistant', 'providerID': 'new-provider', 'modelID': 'new-model'},
+                     'parts': [{'type': 'tool', 'tool': 'read', 'state': {'status': 'completed',
+                              'input': {'filePath': str(marker)}}}]}]
+        if path == '/session/parent/message' and data is None:
+            return [{'info': {'role': 'assistant', 'providerID': 'new-provider', 'modelID': 'new-model'},
+                     'parts': [{'type': 'tool', 'tool': 'task', 'state': {'status': 'completed',
+                              'input': {'subagent_type': 'other-agent'}, 'metadata': {'sessionId': 'child'}}},
+                              {'type': 'text', 'text': next(marker_dir.glob('canary_marker_*.txt')).read_text()}]}]
+        return {}
+    monkeypatch.setattr(route, 'oc', fake_oc)
+    evidence = route.canary({'opencode_cwd': str(tmp_path), 'opencode_project': str(tmp_path)}, 'new-provider/new-model',
+                            'new-agent', ('new-provider', 'new-model'), marker_dir)
+    assert evidence['passed'] is False and evidence['parent_task_completed'] == 0 and evidence['found']
+
+
+def test_rollback_resumes_after_default_route_was_already_restored(tmp_path, monkeypatch):
+    config, root = _workspace(tmp_path)
+    _stub(monkeypatch)
+    monkeypatch.setattr(route, 'reload_api', lambda *args: {'accepted': True})
+    _session(root, 'a' * 24)
+    _session(root, 'b' * 24)
+    receipt = Path(route.apply(config, 'new-provider/new-model', 'new-agent', migrate_live=True)[1]['receipt'])
+    saved = json.loads(receipt.read_text())
+    assert [entry['written'] for entry in saved['migrated']] == [True, True]
+    progress = {'defaults_restored': True, 'restored_sessions': []}
+    for key in ('a' * 24, 'b' * 24):
+        assert json.loads((root / key / 'config.json').read_text())['final_subagent'] == 'new-agent'
+    rollback_json = receipt.with_name('rollback.json')
+    rollback_json.write_text(json.dumps(progress))
+    # 模拟默认路由已恢复、场次尚未还原时中断：配置已回到旧路由。
+    settings = json.loads(config.read_text())
+    settings['session_workflow'].update(OLD)
+    config.write_text(json.dumps(settings))
+    code, result = route.rollback(config, receipt)
+    assert code == 0 and result['reload'].get('resumed') and result['restored_sessions'] == ['a' * 24, 'b' * 24]
+    assert all(json.loads((root / (key * 24) / 'config.json').read_text())['final_subagent'] == OLD['final_subagent']
+               for key in ('a', 'b'))

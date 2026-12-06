@@ -73,8 +73,12 @@ def reload_api(api, expected_rooms=None):
     try:
         reply = http(api.rstrip('/') + '/api/automation/reload', data={})
     except urllib.error.HTTPError as error:
+        try:
+            detail = error.read().decode(errors='replace')[:200]
+        except Exception:  # 错误响应体本身读取失败时，状态码仍足以分类。
+            detail = ''
         return {'accepted': False, 'status': 'rejected' if error.code < 500 else 'unknown', 'http': error.code,
-                'error': error.read().decode(errors='replace')[:200]}
+                'error': detail}
     except Exception as error:  # URLError、OSError、http.client 异常或非 JSON 响应。
         return {'accepted': False, 'status': 'unknown', 'error': f'{type(error).__name__}: {error}'[:200]}
     if not isinstance(reply, dict) or reply.get('accepted') is not True:
@@ -86,6 +90,14 @@ def reload_api(api, expected_rooms=None):
 
 def restore_file(path, backup):
     write_bytes(path, Path(backup).read_bytes(), file_mode(backup))
+
+
+def best_effort(function, *args):
+    """记账类写入失败不改变已完成的恢复，只把错误带回给调用者。"""
+    try:
+        function(*args)
+    except OSError as error:
+        return f'{type(error).__name__}: {error}'[:200]
 
 
 def preview_validation(previous, incoming):
@@ -221,22 +233,28 @@ def canary(settings, model, subagent, expected_child, directory):
                 future.result()
             except Exception as error:
                 evidence['message_error'] = str(error)[:200]
-        parent_models = assistant_models(messages)
-        child_models, matched = [], False
-        for child in children:
-            rows = get(f"/session/{child['id']}/message")
-            child_models += assistant_models(rows)
-            matched |= tuple(expected_child) in assistant_models(rows) and read_marker(rows, marker)
+        # 只认目标 agent 的那次已完成 task，并沿它的 metadata.sessionId 找到对应子会话。
         tasks = tool_parts(messages, 'task')
-        evidence.update(children=len(children), parent_models=parent_models, child_models=sorted(set(child_models)),
-                        parent_task_calls=len(tasks), parent_task_completed=sum(
-                            1 for part in tasks if (part.get('state') or {}).get('status') == 'completed'),
-                        found=token in last_assistant_text(messages), child_marker_read=matched)
-        evidence['passed'] = (evidence['found'] and expected_parent in parent_models and matched
-                              and evidence['parent_task_completed'] == 1)
+        completed = [part for part in tasks if (part.get('state') or {}).get('status') == 'completed'
+                     and (part.get('state') or {}).get('input', {}).get('subagent_type') == subagent]
+        bound = {(part.get('state') or {}).get('metadata', {}).get('sessionId') for part in completed} - {None}
+        final = [m for m in messages if token in ''.join(
+            part.get('text', '') for part in m.get('parts', []) if part.get('type') == 'text')]
+        parent_model = final and [(final[-1]['info'].get('providerID'), final[-1]['info'].get('modelID'))] or []
+        child_models, reads, matched = [], [], bool(bound)
+        for child in bound:
+            rows = get(f'/session/{child}/message')
+            child_models += assistant_models(rows)
+            reads.append(read_marker(rows, marker))
+            matched &= tuple(expected_child) in assistant_models(rows) and reads[-1]
+        evidence.update(children=len(children), parent_models=parent_model, child_models=sorted(set(child_models)),
+                        parent_task_calls=len(tasks), parent_task_completed=len(completed),
+                        found=bool(final), child_marker_read=all(reads) if reads else False)
+        evidence['passed'] = (evidence['found'] and expected_parent in parent_model and matched
+                              and len(tasks) == 1 and len(completed) == 1)
         if not evidence['passed']:
             evidence['reason'] = ('总协调未返回标记内容' if not evidence['found'] else
-                                  '父子会话实际模型、task 完成次数或子任务读取不符合预期')
+                                  '父会话模型、目标 agent 的 task 次数、子会话模型或子任务读取不符合预期')
     finally:
         if pool:
             pool.shutdown(wait=False)
@@ -249,13 +267,12 @@ def canary(settings, model, subagent, expected_child, directory):
                 children = oc(f'/session/{sid}/children', base, headers, project, timeout=10)
             except Exception as error:
                 evidence.setdefault('cleanup_errors', []).append(f'children: {type(error).__name__}')
-                children = []
             for target in [sid] + [child['id'] for child in children]:
                 try:
                     oc(f'/session/{target}', base, headers, project, method='DELETE', timeout=15)
                 except Exception as error:
                     evidence.setdefault('cleanup_errors', []).append(f'{target}: {type(error).__name__}')
-        for leftover in directory.glob('canary_marker_*.tmp.*'):
+        for leftover in directory.glob(f'{marker.name}.tmp.*') if marker else []:
             leftover.unlink(missing_ok=True)
         if marker:
             marker.unlink(missing_ok=True)
@@ -353,15 +370,18 @@ def migrate(root, keys, after, receipt, receipt_path):
         mode = file_mode(directory / 'config.json')
         if not unsubmitted(directory):  # 写前复查，避开 runner 刚提交终审的窗口。
             receipt['preserved'].append(entry['key'])
+            write_json(receipt_path, receipt)
             continue
         config = read_json(directory / 'config.json')
         if after['final_subagent'] in cli_backends() and not config.get('finalize_parallel'):
             receipt['skipped'].append({'key': entry['key'], 'reason': 'finalize_parallel 未启用'})
+            write_json(receipt_path, receipt)
             continue
         entry['before'] = {key: config.get(key) for key in ROUTE_KEYS}
+        write_json(receipt_path, receipt)
         write_json(directory / 'config.json', {**config, **after}, mode)
         entry['written'] = True
-    write_json(receipt_path, receipt)
+        write_json(receipt_path, receipt)
 
 
 def restore_session(directory, before):
@@ -450,20 +470,21 @@ def apply(config_path, model, subagent, *, migrate_live=False, canary_enabled=Tr
     receipt = {'model': model, 'subagent': subagent, 'at': datetime.now(timezone.utc).isoformat(timespec='seconds'),
                'config': str(config_path), 'api': api, 'backup': str(backup), 'before': plan['before'], 'after': after,
                'migrate_live': migrate_live, 'validation': validation, 'preflight': pre,
-               'reload': None, 'migrated': [], 'preserved': [], 'skipped': [], 'rolled_back': False}
+               'workspace_root': settings['workspace_root'], 'reload': None, 'migrated': [], 'preserved': [],
+               'skipped': [], 'rolled_back': False}
     write_json(receipt_path, receipt)
     write_json(config_path, target, mode)
     receipt['reload'] = reload_api(api, rooms)
-    write_json(receipt_path, receipt)
     if not receipt['reload']['accepted']:
+        # 先恢复配置再记账：回执写入失败也不能让新路由留在磁盘上。
         restore_file(config_path, backup)
-        receipt['file_restored'] = True
+        receipt.update(file_restored=True, rolled_back=True)
         if receipt['reload']['status'] == 'unknown':
             receipt['reconverge'] = reload_api(api, rooms)
-        receipt['rolled_back'] = True
-        write_json(receipt_path, receipt)
+        receipt['receipt_error'] = best_effort(write_json, receipt_path, receipt)
         return 2, {'applied': False, 'reason': 'reload 未被接受，已恢复原配置', 'reload': receipt['reload'],
                    'reconverge': receipt.get('reconverge'), 'receipt': str(receipt_path)}
+    write_json(receipt_path, receipt)
     write_json(latest_pointer(config_path), {**{key: receipt[key] for key in ('model', 'subagent', 'at', 'config')},
                                              'receipt': str(receipt_path), 'rolled_back': False})
     if migrate_live:
@@ -529,7 +550,10 @@ def schedule(config_path, model, subagent, run_at, *, migrate_live=False, canary
 
 
 def rollback(config_path, receipt_path=None, *, dry_run=False):
-    """恢复某次 set 之前的默认路由，并还原其中仍符合迁移条件、且仍处于该次路由的场次。"""
+    """恢复某次 set 之前的默认路由，并还原其中已改写、仍符合迁移条件且仍处于该次路由的场次。
+
+    进度记在同目录的 rollback.json：默认路由恢复后中断，再次运行会接着处理剩余场次。
+    """
     config_path = Path(config_path).resolve()
     pointer = latest_pointer(config_path)
     receipt_path = Path(receipt_path) if receipt_path else Path(read_json(pointer)['receipt'])
@@ -542,39 +566,58 @@ def rollback(config_path, receipt_path=None, *, dry_run=False):
     after = tuple(receipt['after'][key] for key in ROUTE_KEYS)
     original, mode = config_path.read_bytes(), file_mode(config_path)
     config = json.loads(original)
-    if route_of(config['session_workflow']) != after:
-        return 1, {'rolled_back': False, 'reason': '当前默认路由已不是该回执写入的路由，未做任何改动'}
     settings = config['session_workflow']
+    progress_path = receipt_path.with_name('rollback.json')
+    progress = read_json(progress_path) if progress_path.exists() else {}
+    resumed = bool(progress.get('defaults_restored')) and route_of(settings) == tuple(before.values())
+    if not resumed and route_of(settings) != after:
+        return 1, {'rolled_back': False, 'reason': '当前默认路由已不是该回执写入的路由，未做任何改动'}
+    root = receipt.get('workspace_root') or settings['workspace_root']
     candidates = []
     for entry in receipt.get('migrated', []):
-        directory = Path(settings['workspace_root']) / entry['key']
-        if entry.get('written') and unsubmitted(directory) and route_of(read_json(directory / 'config.json')) == after:
-            candidates.append(entry['key'])
+        directory = Path(root) / entry['key']
+        if 'before' not in entry or not unsubmitted(directory):
+            continue
+        session = read_json(directory / 'config.json')
+        if session.get('workflow_key') == entry['key'] and route_of(session) == after:
+            candidates.append(entry)
+    done = set(progress.get('restored_sessions', []))
     if dry_run:
-        return 0, {'dry_run': True, 'defaults_before': before, 'restorable_sessions': candidates}
-    for key, value in before.items():
-        if value is None:
-            settings.pop(key, None)
-        else:
-            settings[key] = value
-    api, rooms = settings.get('api', DEFAULT_API), config.get('rooms', {})
-    backup = receipt_path.with_name('rollback.before.json')
-    write_bytes(backup, original, mode)
-    write_json(config_path, config, mode)
-    result = reload_api(api, rooms)
-    if not result['accepted']:
-        restore_file(config_path, backup)
-        if result['status'] == 'unknown':
-            result['reconverge'] = reload_api(api, rooms)
-        return 2, {'rolled_back': False, 'reload': result, 'restored_sessions': []}
-    for key in candidates:
-        restore_session(Path(settings['workspace_root']) / key, next(e['before'] for e in receipt['migrated'] if e['key'] == key))
+        return 0, {'dry_run': True, 'defaults_before': before,
+                   'restorable_sessions': [entry['key'] for entry in candidates if entry['key'] not in done]}
+    if resumed:
+        result = {'accepted': True, 'resumed': True}
+    else:
+        for key, value in before.items():
+            if value is None:
+                settings.pop(key, None)
+            else:
+                settings[key] = value
+        api, rooms = settings.get('api', DEFAULT_API), config.get('rooms', {})
+        backup = receipt_path.with_name('rollback.before.json')
+        write_bytes(backup, original, mode)
+        write_json(config_path, config, mode)
+        result = reload_api(api, rooms)
+        if not result['accepted']:
+            restore_file(config_path, backup)
+            if result['status'] == 'unknown':
+                result['reconverge'] = reload_api(api, rooms)
+            return 2, {'rolled_back': False, 'reload': result, 'restored_sessions': []}
+        write_json(progress_path, {'defaults_restored': True, 'restored_sessions': sorted(done)})
+    for entry in candidates:
+        if entry['key'] in done:
+            continue
+        directory = Path(root) / entry['key']
+        if not unsubmitted(directory) or route_of(read_json(directory / 'config.json')) != after:
+            continue  # 写前复查：runner 已开始终审或路由已变化的场次不动。
+        restore_session(directory, entry['before'])
+        done.add(entry['key'])
+        write_json(progress_path, {'defaults_restored': True, 'restored_sessions': sorted(done)})
     receipt.update(rolled_back=True, rollback_at=datetime.now(timezone.utc).isoformat(timespec='seconds'))
-    write_json(receipt_path, receipt)
-    write_json(receipt_path.with_name('rollback.json'), {'reload': result, 'restored_sessions': candidates})
+    best_effort(write_json, receipt_path, receipt)
     if pointer.exists() and read_json(pointer).get('receipt') == str(receipt_path):
-        write_json(pointer, {**read_json(pointer), 'rolled_back': True})
-    return 0, {'rolled_back': True, 'reload': result, 'restored_sessions': candidates}
+        best_effort(write_json, pointer, {**read_json(pointer), 'rolled_back': True})
+    return 0, {'rolled_back': True, 'reload': result, 'restored_sessions': sorted(done)}
 
 
 def configure_parser(commands):
