@@ -61,6 +61,6 @@ bili-live warehouse backfill-pages \
 
 ## 已发布场次回填
 
-`bili-live warehouse backfill-remote-pages --warehouse /PRIVATE/warehouse.sqlite3 --session-root /PRIVATE/live_sessions` 只读预演。`--execute` 为已完成的远端场次计算一次身份归属，并把合并结果直接写进公开的 HTML 和 JSON：已解出的账号显示数仓里的最新非打码昵称，包括只在其他场次露出过的昵称；未解出的行保持采集时的打码昵称。本地网关与公开页渲染同一份汇总，不按访问者替换昵称。时间、礼物总计和点歌跟进不变。先校验候选，再发布并读回两文件，最后更新本地。若传输中断，私有 `identity_remote_pending.json` 保留可重试候选；旧规则生成的候选留待检查，不自动续跑。
+`bili-live warehouse backfill-remote-pages --warehouse /PRIVATE/warehouse.sqlite3 --session-root /PRIVATE/live_sessions` 只读预演。`--execute` 为已完成的远端场次计算一次身份归属，并把合并结果直接写进公开的 HTML 和 JSON：已解出的账号显示数仓里的最新非打码昵称，包括只在其他场次露出过的昵称；未解出的事件保持采集原样，汇总里沿用原有的打码昵称或合计行。本地网关与公开页渲染同一份汇总，不按访问者替换昵称。时间、礼物总计和点歌跟进不变。先校验候选，再发布并读回两文件，最后更新本地。若传输中断，私有 `identity_remote_pending.json` 保留可重试候选；旧规则生成的候选留待检查，不自动续跑。
 
-人工归属保存在当前场次工作区的 `gift_identity_overrides.json`（不放入 `public/`）。格式为 `{"schema_version":1,"room_id":"123456","session_start":"2030-01-01T00:00:00+00:00","cutoff":"2030-01-01T01:00:00+00:00","assignments":[{"uid":"880001","name":"示例昵称","transactions":[["example-order",0]]}]}`。按订单 ID 和包内索引匹配；重跑时应用到同一份送礼汇总，公开页与本地页同时生效。无匹配、重复订单、范围不符或与已有归属冲突时，该场改用自动归属并记录警告，不阻塞发布。
+人工归属保存在当前场次工作区的 `gift_identity_overrides.json`（不放入 `public/`）。格式为 `{"schema_version":1,"room_id":"123456","session_start":"2030-01-01T00:00:00+00:00","cutoff":"2030-01-01T01:00:00+00:00","assignments":[{"uid":"880001","name":"示例昵称","transactions":[["example-order",0]]}]}`。按订单 ID 和包内索引匹配；重跑时应用到同一份送礼汇总，公开页与本地页同时生效。无匹配、重复订单、范围不符或与已有归属冲突时，该场改用自动归属，在命令结果的 `fallbacks` 中列出并记录警告，不阻塞发布。候选会记下生成时人工归属文件的指纹；续跑前文件已变化则停止并报告 `skipped_override_changed`，确认后再处理待发布候选。

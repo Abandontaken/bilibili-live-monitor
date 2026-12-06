@@ -65,6 +65,7 @@ def test_override_reaches_the_published_page_and_invalid_files_do_not_block(tmp_
     monkeypatch.setattr(backfill, '_load_blind_box_assignments', lambda *args: {})
     monkeypatch.setattr(backfill, 'verify_snapshot', lambda *args, **kw: {'valid': True})
     publications = []
+    fallbacks = []
 
     def capture(_cfg, _workflow, pending, transaction):
         publications.append(transaction['files'])
@@ -73,7 +74,7 @@ def test_override_reaches_the_published_page_and_invalid_files_do_not_block(tmp_
     monkeypatch.setattr(backfill, '_apply', capture)
 
     def run():
-        return backfill._session(tmp_path, tmp_path / 'warehouse.db', lambda: ({}, {}, {}), True, target)
+        return backfill._session(tmp_path, tmp_path / 'warehouse.db', lambda: ({}, {}, {}), True, target, fallbacks)
 
     assert run() == 'published'
     doc = {'schema_version': 1, 'room_id': '1', 'session_start': start, 'cutoff': end,
@@ -88,4 +89,5 @@ def test_override_reaches_the_published_page_and_invalid_files_do_not_block(tmp_
         override.write_text(json.dumps(invalid))
         assert run() == 'published'
     assert len(publications) == 5 and all(item == automatic for item in publications[2:])
+    assert fallbacks == [{'session': tmp_path.name, 'reason': 'invalid_override'}] * 3
     assert not (tmp_path / 'gift_identity_summary.json').exists()

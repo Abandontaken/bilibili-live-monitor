@@ -6,6 +6,7 @@ import pytest
 
 from bilibili_live_monitor import warehouse_remote_backfill as backfill
 from bilibili_live_monitor.activity_summary import summarize_gifters
+from bilibili_live_monitor.gift_identity_overrides import OVERRIDE_FILE
 from bilibili_live_monitor.time_utils import epoch
 
 
@@ -44,6 +45,7 @@ def _published_session(tmp_path, monkeypatch, source, resolved):
     monkeypatch.setattr(backfill, '_load_blind_box_assignments', lambda *args: {})
     monkeypatch.setattr(backfill, 'verify_snapshot', lambda *args, **kw: {'valid': True})
     publications = []
+    fallbacks = []
 
     def capture(_cfg, _workflow, pending, transaction):
         publications.append(transaction['files'])
@@ -52,10 +54,10 @@ def _published_session(tmp_path, monkeypatch, source, resolved):
     monkeypatch.setattr(backfill, '_apply', capture)
 
     def run(execute=True):
-        return backfill._session(
-            tmp_path, tmp_path / 'warehouse.db', lambda: ({}, {}, {}), execute, (cfg['remote'], cfg['url']))
+        return backfill._session(tmp_path, tmp_path / 'warehouse.db', lambda: ({}, {}, {}), execute,
+                                 (cfg['remote'], cfg['url']), fallbacks)
 
-    return run, publications
+    return run, publications, fallbacks
 
 
 def test_published_page_and_snapshot_carry_the_same_merged_names(tmp_path, monkeypatch):
@@ -64,7 +66,7 @@ def test_published_page_and_snapshot_carry_the_same_merged_names(tmp_path, monke
     source = {'items': [('gift', '2026-01-01T01:00:00+00:00', {**gift, 'author': 'A***', 'identity_status': 'unresolved'})]}
     resolved = {'items': [('gift', '2026-01-01T01:00:00+00:00',
                            {**gift, 'author': 'Known Elsewhere', 'sender_uid': '11', 'identity_status': 'uid'})]}
-    run, publications = _published_session(tmp_path, monkeypatch, source, resolved)
+    run, publications, _ = _published_session(tmp_path, monkeypatch, source, resolved)
     assert run() == 'published'
     page = publications[0]['index.html']
     assert 'Known Elsewhere' in page and '已识别观众' not in page and 'A***' not in page
@@ -78,12 +80,46 @@ def test_published_page_and_snapshot_carry_the_same_merged_names(tmp_path, monke
 
 def test_candidates_staged_under_the_old_name_rule_are_not_resumed(tmp_path, monkeypatch):
     source = resolved = {'items': []}
-    run, publications = _published_session(tmp_path, monkeypatch, source, resolved)
+    run, _, _ = _published_session(tmp_path, monkeypatch, source, resolved)
     pending = tmp_path / 'identity_remote_pending.json'
     pending.write_text(json.dumps({'identity_projection': 1}))
-    assert run() == 'skipped_legacy_pending' and not publications
-    pending.write_text(json.dumps({'identity_projection': backfill.IDENTITY_PROJECTION}))
+    assert run() == 'skipped_legacy_pending'
+    pending.write_text(json.dumps({'identity_projection': backfill.IDENTITY_PROJECTION, 'override_hash': None}))
     assert run(execute=False) == 'pending_publication' and pending.exists()
+    (tmp_path / OVERRIDE_FILE).write_text('{}')
+    assert run(execute=False) == 'skipped_override_changed' and pending.exists()
+
+
+def test_interrupted_candidate_is_not_published_after_the_override_file_changes(tmp_path, monkeypatch):
+    start, end = '2026-01-01T00:00:00+00:00', '2026-01-01T01:00:00+00:00'
+    gift = {'room_id': '1', 'author': 'A***', 'identity_status': 'unresolved',
+            'gift': {'event_type': 'SEND_GIFT', 'event_id': 'example', 'batch_index': 0,
+                     'num': 1, 'price': 1000, 'coin_type': 'gold'}}
+    item = ('gift', end, gift)
+    found = ('gift', end, {**gift, 'author': 'Known', 'sender_uid': '11', 'identity_status': 'uid'})
+    run, _, fallbacks = _published_session(tmp_path, monkeypatch, {'items': [item]}, {'items': [found]})
+    attempts = []
+
+    def apply(_cfg, _workflow, pending, transaction):
+        attempts.append(transaction['files'])
+        if len(attempts) == 1:
+            raise OSError('interrupted')
+        pending.unlink()
+
+    monkeypatch.setattr(backfill, '_apply', apply)
+    override = tmp_path / OVERRIDE_FILE
+    override.write_text('{}')
+    pending = tmp_path / 'identity_remote_pending.json'
+    with pytest.raises(OSError):
+        run()
+    assert pending.is_file() and len(attempts) == 1 and 'Known' in attempts[0]['index.html']
+    assert fallbacks == [{'session': tmp_path.name, 'reason': 'invalid_override'}]
+    override.write_text(json.dumps({
+        'schema_version': 1, 'room_id': '1', 'session_start': start, 'cutoff': end,
+        'assignments': [{'uid': '11', 'name': 'Manual Name', 'transactions': [['example', 0]]}]}))
+    assert run() == 'skipped_override_changed' and len(attempts) == 1
+    pending.unlink()
+    assert run() == 'published' and 'Manual Name' in attempts[1]['index.html']
 
 
 def test_partial_upload_retries_without_overwriting_unrelated_remote(tmp_path, monkeypatch):
