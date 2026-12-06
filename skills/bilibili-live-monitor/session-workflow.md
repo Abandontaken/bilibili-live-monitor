@@ -122,6 +122,8 @@ python -m bilibili_live_monitor.audience_crm build --config .local/example-crm.j
 
 音乐与杂谈终审默认使用 OpenCode 原生 `final_subagent`（如 `"general"`）配合 `final_model`（如 `"qwen38/qwen3.8-27b"` 或 `"ollama-cloud/glm-5.3-flash"`）直接通过 `task` 分片写出 `NNN.result.json` 并执行 `finish`，无需依赖 Cursor CLI。也可设置 `final_subagent: "cursor_cli_grok"`，通过本机 Launcher 托管 Cursor CLI 分片：分片固定使用 `grok-4.7-high`，总协调由显式 `final_model: "provider/model"` 独立选择，不继承实时 `model`；必须启用 `finalize_parallel`，并发上限为十，总协调审核候选并执行 `accept` 后继续合并、来源登记与完成验收。热加载默认值只影响后续初始化的场次，已有场次保留其冻结配置。
 
+切换终审路由用 `bili-live final-model`：`show --config <automation.json>` 查看默认路由、在播场次的实际绑定和待执行的切换任务；`set --config <automation.json> --model <provider/model> --subagent <agent>` 立即切换，`schedule` 用 `--at <带时区的ISO时间>` 经本机 Launcher 定时执行同一条 `set`，`rollback` 按最近一次 `set` 的回执恢复。`set` 先用 `reload_plan` 预演服务端校验，核对目标 OpenCode 服务的 `/agent`（CLI 分片后端则核对 Launcher、`finalize_parallel` 与对应 CLI 的登录或安装），默认再以总协调和分片各跑一次只读 `task` 的 canary 核对双方实际模型，然后备份、原子写入配置并 `POST /api/automation/reload`；reload 未被接受时恢复原文件，预检或 canary 不通过时不改动配置。默认只影响之后初始化的场次；`--migrate-live` 额外改写尚未创建终审会话、未提交且未冻结分片计划的场次 `config.json`，写入前复查场次状态，已提交或已冻结的场次保留原路由。每次 `set` 在配置文件同目录的 `final_model_switches/` 留回执。`--dry-run` 只预演，不写配置、不 reload、不发 canary；`--no-canary` 跳过真实模型调用。canary 会在目标 OpenCode 服务新建并删除一个临时会话。
+
 `session_workflow` 支持可选配置 `warehouse_database: "/PRIVATE/live_warehouse.sqlite3"`（透传至单场 `config.json`）。生成 `talk_finalize` 与 `session_finalize` 的纠错旁证 `danmaku` 时，若弹幕昵称为未登录采集的打码格式（如 `某***`，不含 `神秘人`），程序自动只读构建本场 `raw_events` 明文身份池并按需只读查询数仓 `dim_users` / `dim_user_faces`，将解出的真实昵称填入分片输入供同音字纠错引用，不修改源库 `monitor.sqlite3`。
 
 ### 整场文件式查证（可选）

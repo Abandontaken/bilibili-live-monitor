@@ -1,5 +1,10 @@
 # 工作记录
 
+## 终审路由切换 CLI
+
+- 新增 `bili-live final-model`（`show` / `set` / `schedule` / `rollback`），把切换 `session_workflow.final_model` 与 `final_subagent` 收成一个入口：用 `reload_plan` 预演服务端校验，核对目标 agent 或 CLI 分片后端的前置条件，默认跑一次父子 canary 核对总协调与分片的实际模型，再备份、原子写入并热加载；reload 未被接受时恢复原配置，预检或 canary 不通过时不改动配置。`--migrate-live` 只改写尚未提交终审且未冻结分片计划的场次 `config.json`，写入前复查场次状态；回执落在配置文件同目录的 `final_model_switches/`，`rollback` 据此恢复默认路由和仍符合条件的场次。
+- 验证：`pytest -q` 1623 项通过，`ruff check src tests` 通过。
+
 ## 主播画像与公会只读查询
 
 - 新增 `bili-live anchor-profile` CLI 与子 skill `skills/bilibili-live-monitor/anchor-profile.md`，支持 `--uid` 或 `--room-id` 免登录只读查询 B 站官方非 WBI 公开画像与 LAPLACE 公会增强信息（可选 `--with-history` 与 `--skip-laplace`）。不启 Chrome、不改采集进程或数仓；第三方接口遇 `403`/`429` 质询立即熔断并保留官方数据。
