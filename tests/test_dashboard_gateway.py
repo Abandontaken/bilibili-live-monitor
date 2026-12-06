@@ -328,18 +328,18 @@ def test_handoff_history_sessions_and_pages_revalidate(tmp_path, invalid_summary
         assert client.get('/instances/guest/sessions/' + 'a'*24 + '/').status_code == 404
 
 
-def test_gateway_renders_prepared_gift_summary_for_configured_private_view(tmp_path):
+def test_gateway_serves_the_published_gift_summary_and_ignores_retired_private_overlays(tmp_path):
     key = 'a' * 24
     session = tmp_path / key
     (session / 'public').mkdir(parents=True)
     start, end = '2026-01-01T01:00:00+00:00', '2026-01-01T02:00:00+00:00'
     (session / 'config.json').write_text(json.dumps({'room_id': '1', 'start_utc': start}))
     (session / 'workflow.json').write_text('{"stage":"completed"}')
-    (session / 'public/index.html').write_text('<html><main><section id="gift-summary">Masked</section></main></html>')
+    (session / 'public/index.html').write_text('<html><main><section id="gift-summary">Published</section></main></html>')
     snapshot = {'phase': 'completed', 'session_start': start, 'updated_at': end, 'session_summary': {}}
     (session / 'public/snapshot.json').write_text(json.dumps(snapshot))
     (session / 'gift_identity_summary.json').write_text(json.dumps({**snapshot, 'gift_summary': [
-        {'name': 'Prepared Name', 'gift_count': 2, 'gift_count_unknown': 0, 'amount_unknown': 0,
+        {'name': 'Stale Sidecar', 'gift_count': 2, 'gift_count_unknown': 0, 'amount_unknown': 0,
          'gift_value_basis': 'gift-output-v1', 'value_yuan': 12.34},
     ]}))
     config = {'private_gift_identity_login': 'owner@example.test', 'instances': [
@@ -348,14 +348,12 @@ def test_gateway_renders_prepared_gift_summary_for_configured_private_view(tmp_p
     ]}
     with TestClient(create_gateway(config)) as client:
         base = f'/instances/guest/sessions/{key}/'
-        assert 'Masked' in client.get(base).text
-        assert 'Masked' in client.get(base, headers={'Tailscale-User-Login': 'other@example.test'}).text
-        headers = {'Tailscale-User-Login': 'owner@example.test'}
-        response = client.get(base, headers=headers)
-        assert 'Prepared Name' in response.text and '12.34' in response.text
-        assert response.headers['cache-control'] == 'private, no-store'
-        assert client.get(base + 'snapshot.json', headers=headers).json() == snapshot
-        assert client.get(base + 'gift_identity_summary.json', headers=headers).status_code == 404
+        for headers in ({}, {'Tailscale-User-Login': 'owner@example.test'}):
+            response = client.get(base, headers=headers)
+            assert 'Published' in response.text and 'Stale Sidecar' not in response.text
+            assert 'private, no-store' not in response.headers.get('cache-control', '')
+        assert client.get(base + 'snapshot.json').json() == snapshot
+        assert client.get(base + 'gift_identity_summary.json').status_code == 404
 
 
 def test_metadata_light_handoff_report_remains_available(tmp_path):
