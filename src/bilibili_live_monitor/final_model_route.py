@@ -333,10 +333,16 @@ def preflight(settings, model, subagent, canary_enabled, receipts, executor_mode
             report['canary'] = canary(settings, model, subagent, expected_child, receipts)
             checks['canary'] = report['canary']['passed']
     else:
+        from .cursor_finalize import AGY_BACKEND, AGY_MODEL
         checks['launcher'] = launcher_health(settings.get('launcher', DEFAULT_LAUNCHER))
         checks['finalize_parallel'] = settings.get('finalize_parallel', True) is True
         if subagent == 'cursor_cli_grok':
             checks['cli_logged_in'], checks['cli_output'] = command_ok(['cursor', 'agent', 'status'], 'Logged in')
+        elif subagent == AGY_BACKEND:
+            bin_path = Path.home() / '.local/bin/agy'
+            checks['cli_installed'], checks['cli_output'] = command_ok(
+                [str(bin_path) if bin_path.is_file() else 'agy', 'models'], AGY_MODEL + '\t')
+            report['executor_model'] = AGY_MODEL
         else:
             checks['cli_installed'], checks['cli_output'] = command_ok([str(Path.home() / '.grok/bin/grok'), '--version'])
             checks['note'] = '仅确认 Grok Build CLI 可执行，登录态未验证；总协调模型未探测'

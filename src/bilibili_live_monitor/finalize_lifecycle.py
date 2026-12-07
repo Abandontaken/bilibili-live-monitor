@@ -3,6 +3,7 @@ import json
 import subprocess
 from pathlib import Path
 
+from .cursor_finalize import BACKENDS
 from .live_share import atomic_json
 from .session_ai import ai_control
 
@@ -132,7 +133,7 @@ def supervise(config, state, session, root, now, *, key='coordinator_watch', act
                     if root.name == 'talk_finalize' else '按原合同merge/校正重审/finish')
     uses_cli = (
         (key == 'audience_watch' and config.get('author_agent') in ('cursor_grok_cli', 'grok_build_cli'))
-        or (key != 'audience_watch' and config.get('final_subagent') in ('cursor_cli_grok', 'grok_build_cli'))
+        or (key != 'audience_watch' and config.get('final_subagent') in BACKENDS)
     )
     author = config.get('author_agent')
     review_line = (
