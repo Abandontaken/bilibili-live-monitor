@@ -121,6 +121,31 @@ def test_only_future_publish_mapping_can_change():
     assert config['session_workflow']['publish']['default'] == {}
 
 
+@pytest.mark.asyncio
+async def test_talk_candidate_format_hot_reloads_in_both_directions(tmp_path):
+    store = Store(tmp_path / 'monitor.sqlite3')
+    platform = SimpleNamespace(store=store, monitor=SimpleNamespace(browser=None))
+    base = {'rooms': {}, 'session_workflow': {'enabled': False}}
+    service = Automation(platform, SimpleNamespace(), deepcopy(base))
+    service.start = AsyncMock()
+    try:
+        for value in (True, False, True):
+            incoming = deepcopy(base)
+            incoming['session_workflow']['talk_local_patches'] = value
+            assert (await service.reload_rooms(incoming))['accepted']
+            assert service.workflows.config['talk_local_patches'] is value
+        invalid = deepcopy(base)
+        invalid['session_workflow']['talk_local_patches'] = 'false'
+        with pytest.raises(ValueError, match='talk_local_patches'):
+            await service.reload_rooms(invalid)
+        assert service.workflows.config['talk_local_patches'] is True
+        assert (await service.reload_rooms(base))['accepted']
+        assert 'talk_local_patches' not in service.workflows.config
+    finally:
+        await service.close()
+        store.close()
+
+
 @pytest.mark.parametrize(('key', 'value'), [
     ('model', None), ('model', 1), ('model', 'bare-model'), ('model', '/model'),
     ('model', 'provider/'), ('model', ' provider/model'),

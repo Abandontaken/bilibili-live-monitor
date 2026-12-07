@@ -81,6 +81,41 @@ def test_database_tampering_invalidates_marker(setup):
     assert not module.complete(config)
 
 
+def test_sparse_patches_share_candidate_gate_and_commit_without_recopy(setup):
+    from bilibili_live_monitor.cursor_finalize import validate_candidate
+    from bilibili_live_monitor.talk_patches import FORMAT
+
+    config, segments = setup
+    config['talk_local_patches'] = True
+    segments[0]['text'] = '人机票，人机票。谢谢大家！哈哈哈。'
+    plan = module.prepare(config)
+    input_hashes = [Path(s['input']).read_bytes() for s in plan['shards']]
+    edit = {'seq': 1, 'old': '人机票', 'new': '人气票', 'reason': '术语', 'evidence': []}
+    for i, shard in enumerate(plan['shards']):
+        assert shard['result_format'] == FORMAT
+        candidate = {'plan_id': plan['id'], 'edits': [{**edit, 'occurrence': 2}] if not i else []}
+        if not i:
+            for invalid in (edit, {**edit, 'seq': 2}, {**edit, 'new': ''},
+                            {**edit, 'occurrence': True}, {**edit, 'occurrence': 3},
+                            {**edit, 'old': '无此句'}, {**edit, 'old': '哈哈', 'new': '呵呵'},
+                            {**edit, 'evidence': [{'id': 'm:fake', 'quote': '错'}]}):
+                with pytest.raises(ValueError):
+                    validate_candidate(Path(config['workspace']), plan, shard, 'talk_finalize',
+                                       {'plan_id': plan['id'], 'edits': [invalid]})
+            with pytest.raises(ValueError, match='重叠'):
+                validate_candidate(Path(config['workspace']), plan, shard, 'talk_finalize',
+                                   {'plan_id': plan['id'], 'edits': candidate['edits'] * 2})
+        assert validate_candidate(Path(config['workspace']), plan, shard, 'talk_finalize', candidate) == candidate
+        Path(shard['result']).write_text(json.dumps(candidate))
+    # Existing plans keep their chosen format, even if the default changes midflight.
+    config['talk_local_patches'] = False
+    assert module.finish(config)['rows'] == 2
+    rows = module.completed_rows(config)
+    assert [r['corrected_text'] for r in rows] == ['人机票，人气票。谢谢大家！哈哈哈。', segments[1]['text']]
+    assert rows[0]['fingerprint'] == json.loads(input_hashes[0])['windows'][0]['fingerprint']
+    assert [Path(s['input']).read_bytes() for s in plan['shards']] == input_hashes
+
+
 def test_talk_prompt_prohibits_search_and_shared_writes(setup, monkeypatch):
     from bilibili_live_monitor import session_finalize
     config, _ = setup
@@ -97,6 +132,26 @@ def test_talk_prompt_prohibits_search_and_shared_writes(setup, monkeypatch):
     assert '上下文窗口只读不输出' in prompts[0]
     assert routed == ['final-provider/final']
     assert config['model'] == 'realtime-provider/realtime'
+
+
+def test_patch_prompts_preserve_sparse_contract_for_native_and_hydrogen(setup, monkeypatch):
+    from bilibili_live_monitor import session_finalize
+    from bilibili_live_monitor.cursor_finalize import AGY_BACKEND, agy_packet, coordinator_prompt
+
+    config, _ = setup
+    config.update(talk_local_patches=True, _config_path='/synthetic/config.json',
+                  model='synthetic/model', final_model='synthetic/model', final_subagent=AGY_BACKEND)
+    prompts = []
+    monkeypatch.setattr(session_finalize, 'dispatch', lambda c, _, prompt, root, cb:
+                        prompts.extend((prompt, coordinator_prompt(c, prompt, root))))
+    module.submit(config, 'synthetic-session')
+    native, cli = prompts
+    assert '没有编辑的窗口无需列出' in native
+    assert '空 edits 合法，无须全窗覆盖或输出 fingerprint' in cli
+    assert '目标覆盖、plan_id/fingerprint' not in cli
+    packet, _ = agy_packet(Path(config['workspace']), module.prepare(config)['shards'][0], 'talk_finalize')
+    assert '全片不改则 edits=[]' in packet.read_text()
+    assert '原样保留 seq 整数、fingerprint' not in packet.read_text()
 
 
 @pytest.mark.parametrize('legacy', [False, True])

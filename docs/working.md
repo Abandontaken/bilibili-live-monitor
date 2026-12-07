@@ -1,5 +1,11 @@
 # 工作记录
 
+## 杂谈终审局部替换候选
+
+- `session_workflow.talk_local_patches` 供新杂谈计划选择局部替换格式，默认关闭；已冻结的计划继续使用创建时的格式。模型只返回有证据的短替换，程序按原文定位并重建窗口，回填指纹，保留原入库接口。原生子代理和 CLI 分片走同一个校验器。
+- 通过现有自动化热加载切换 `session_workflow.talk_local_patches`：`true` 选择局部替换，`false` 或省略选择整窗。新初始化场次读取更新后的设置，已有场次配置和冻结计划不迁移。
+- 复核覆盖重复片段的唯一定位、拒绝重叠替换、原生与 Hydrogen 的候选合同，以及旧计划复用。`pytest -q` 1660 项通过，`ruff check src tests` 通过。
+
 ## 终审路由切换 CLI
 
 - 支持 `antigravity_cli_hydrogen` 执行音乐和杂谈终审分片，固定 Gemini 4 Hydrogen High。沿用总协调审核及入库流程；CLI 每次只读隔离目录内的单片输入，需成功退出并通过候选校验。
