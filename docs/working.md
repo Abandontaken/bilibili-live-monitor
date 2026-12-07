@@ -1,5 +1,12 @@
 # 工作记录
 
+## 终审路由切换 CLI
+
+- 新增 `bili-live final-model`（`show` / `set` / `schedule` / `rollback`），把切换 `session_workflow.final_model` 与 `final_subagent` 收成一个入口。`set` 先用 `reload_plan` 预演服务端校验；预检对原生 agent 核对 OpenCode `/agent` 并默认跑一次父子 canary（只回复本次父子会话树的权限请求，只认目标 agent 的那次已完成 `task`，沿其子会话核对子模型与对标记文件的读取，并核对返回标记的父消息模型），对两个 CLI 分片后端核对 Launcher、`finalize_parallel` 与对应 CLI。通过后写前复读配置、只合并两个路由键、备份、原子写入并热加载；4xx 视为拒绝，其余未接受的结果都视为未知，一律先恢复原文件再记账，未知时再 reload 一次。`--migrate-live` 只改写已知进行中阶段、尚未提交终审且未冻结分片计划的场次 `config.json`，逐场先登记带原路由的写入意图、再复读改写并记完成，目标为 CLI 分片后端而该场未启用并行时跳过。`rollback` 只接受属于同一份配置、尚未回滚且当前默认路由仍等于该次写入值的回执（默认路由已恢复的中断回滚可续跑），进度记在 `rollback.json`。迁移与 runner 之间没有共同锁，runner 在同一轮内已开始提交终审的场次继续用它提交时的路由。
+- 验证：`pytest -q` 1639 项通过，`ruff check src tests` 通过。
+- 跟进修正：真实 OpenCode 上删除父会话会级联删除子会话，随后再删子会话返回 404；canary 清理把这种 404 视为已清理，不再因此误判未通过。`show` 只列出未收尾场次，已完成与 attention 场次只给出数量。
+- canary 在中止父会话后重新枚举子会话，并合并此前已知的子会话；只有删除请求的 404 视为已清理，中止和枚举失败仍保留为错误。
+
 ## 主播画像与公会只读查询
 
 - 新增 `bili-live anchor-profile` CLI 与子 skill `skills/bilibili-live-monitor/anchor-profile.md`，支持 `--uid` 或 `--room-id` 免登录只读查询 B 站官方非 WBI 公开画像与 LAPLACE 公会增强信息（可选 `--with-history` 与 `--skip-laplace`）。不启 Chrome、不改采集进程或数仓；第三方接口遇 `403`/`429` 质询立即熔断并保留官方数据。
@@ -1023,5 +1030,10 @@
 # 礼物展示一致性
 
 - 复用归档汇总的房间从同一份共享数据读取周期送礼占比和分母，要求日期窗一致。
-- 数仓回填先写本机场次目录的私有礼物汇总。网关仅渲染匹配冻结时间的汇总。私网昵称展示须配置 `archive.private_gift_identity_rooms` 与 `private_gift_identity_login`，且只允许在由 Tailscale Serve 独占转发的回环监听器上启用；不应由普通反代或 Funnel 转发。
+- 数仓回填先写本机场次目录的私有礼物汇总。网关仅渲染匹配冻结时间的汇总。私网昵称展示须配置 `archive.private_gift_identity_rooms` 与 `private_gift_identity_login`，且只允许在由 Tailscale Serve 独占转发的回环监听器上启用；不应由普通反代或 Funnel 转发。（旧行为，已由文末「公开页与本地页统一显示合并后的昵称」一节取代。）
 - 私有场次目录可保存 `gift_identity_overrides.json`，把人工归属绑定到冻结时间和具体订单。重跑时写入私有礼物汇总；公开投影不使用人工归属。
+# 公开页与本地页统一显示合并后的昵称
+
+- 已发布场次的身份回填只产出一份送礼汇总：数仓解出的账号显示最新非打码昵称，包括只在其他场次露出过的昵称；未解出的事件保持采集原样，汇总里沿用原有的打码昵称或合计行。公开 HTML、公开 JSON 和本地网关渲染同一份内容。上一节的私网替换路径及两项配置随之取消。
+- 人工归属进入同一份汇总；文件无效时记录警告并按自动归属继续。旧规则生成的待发布候选不续跑。
+- 打码昵称来自未登录的采集连接：采集端拿不到 UID 和完整昵称，观众并没有选择匿名，因此不再对公开页单独收紧。`docs/prd.md`、`docs/formulation.md` 与数仓、数据口径两份 skill 中把打码写成观众匿名行为的措辞已同步改正。

@@ -217,7 +217,6 @@ def create_gateway(config, *, transport=None, prewarm_archives=False):
     resources_url = resource_url(config.get('resources_url'))
     message_database = config.get('message_database')
     instances = validate_instances(config['instances'])
-    private_identity_login = config.get('private_gift_identity_login')
     enable_prewarm = bool(prewarm_archives or config.get('prewarm_archives'))
     archive_cache = {}
     archive_locks = {}
@@ -491,7 +490,7 @@ def create_gateway(config, *, transport=None, prewarm_archives=False):
 
     @app.get('/instances/{ident}/sessions/{key}/')
     @app.get('/instances/{ident}/sessions/{key}/{asset}')
-    async def session_file(request: Request, ident: str, key: str, asset: str = 'index.html'):
+    async def session_file(ident: str, key: str, asset: str = 'index.html'):
         row = instance(ident)
         if not re.fullmatch(r'[a-f0-9]{24}', key) or asset not in ('index.html', 'snapshot.json', 'data.json') or not row.get('session_root'):
             raise HTTPException(404, '结果不存在')
@@ -572,24 +571,9 @@ def create_gateway(config, *, transport=None, prewarm_archives=False):
                         navigation = {}
                     navigation['home_url'] = link
                     page = path.read_text()
-                    private = False
-                    # This opt-in is for a loopback backend behind Tailscale Serve only.
-                    if (rid in archive.get('private_gift_identity_rooms', []) and private_identity_login
-                            and request.headers.get('tailscale-user-login') == private_identity_login
-                            and snapshot.get('phase') == 'completed'):
-                        from .activity_summary import render_gifters
-                        from .warehouse_remote_backfill import PRIVATE_GIFT_SUMMARY, _replace_section
-                        try:
-                            merged = read_object(root, root / key / PRIVATE_GIFT_SUMMARY)
-                            if all(merged.get(k) == snapshot.get(k) for k in ('session_start', 'updated_at')):
-                                page = _replace_section(page, 'gift-summary',
-                                                        lambda _: render_gifters(merged['gift_summary']))
-                                private = True
-                        except (OSError, ValueError, TypeError, KeyError):
-                            pass
                     page = session_overview(page, row['archive']['rooms'][rid], snapshot,
                                             navigation=navigation)
-                    return HTMLResponse(page, headers={'Cache-Control': 'private, no-store'} if private else None)
+                    return HTMLResponse(page)
             except (OSError, ValueError, TypeError):
                 pass
         return FileResponse(path)

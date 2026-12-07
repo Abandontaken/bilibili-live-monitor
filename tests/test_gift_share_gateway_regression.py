@@ -1,5 +1,5 @@
 from bilibili_live_monitor.archive_summary import apply_shared_period_shares
-from bilibili_live_monitor.warehouse_remote_backfill import _private_identity_source
+from bilibili_live_monitor.warehouse_remote_backfill import _merged_gift_source
 
 
 def test_shared_period_uses_matching_window_and_its_gift_denominator():
@@ -28,7 +28,7 @@ def test_shared_period_does_not_mix_incompatible_gift_totals_or_missing_counts()
         assert period['gift_share'] == {'label': 'Owner', 'percentage': None}
 
 
-def test_private_view_displays_resolved_names_without_an_existing_table_or_individual_opt_in():
+def test_merged_view_displays_resolved_names_without_an_existing_table_or_individual_opt_in():
     old = [('gift', 'at', {'author': 'a***'}), ('gift', 'at', {'author': 'a***'}),
            ('gift', 'at', {'author': 'b***'}), ('gift', 'at', {'author': '神秘人'})]
     resolved = [('gift', 'at', {'author': 'Apple', 'sender_uid': '11', 'identity_status': 'uid'}),
@@ -36,7 +36,7 @@ def test_private_view_displays_resolved_names_without_an_existing_table_or_indiv
                 ('gift', 'at', {'author': 'Banana', 'sender_uid': '22', 'identity_status': 'uid'}),
                 ('gift', 'at', {'author': 'Apple', 'sender_uid': '11', 'identity_status': 'uid',
                                 'sender_hidden': True})]
-    result = _private_identity_source({'items': old}, {'items': resolved})
+    result = _merged_gift_source({'items': old}, {'items': resolved})
     assert [data['author'] for _, _, data in result['items']] == ['Apple', 'a***', 'Banana', '神秘人']
     assert old[0][2]['author'] == 'a***'
 
@@ -44,5 +44,5 @@ def test_private_view_displays_resolved_names_without_an_existing_table_or_indiv
 def test_confirmed_uid_survives_a_missing_display_name():
     source = {'items': [('gift', 'at', {'author': 'a***', 'identity_status': 'unresolved'})]}
     resolved = {'items': [('gift', 'at', {'author': 'a***', 'identity_status': 'uid', 'sender_uid': '11'})]}
-    merged = _private_identity_source(source, resolved)
+    merged = _merged_gift_source(source, resolved)
     assert merged['items'][0][2] == {'author': '已识别观众', 'identity_status': 'uid', 'sender_uid': '11'}
