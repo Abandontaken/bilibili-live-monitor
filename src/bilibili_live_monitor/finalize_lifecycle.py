@@ -136,6 +136,9 @@ def supervise(config, state, session, root, now, *, key='coordinator_watch', act
         or (key != 'audience_watch' and config.get('final_subagent') in BACKENDS)
     )
     author = config.get('author_agent')
+    result_checks = ('按plan中各片冻结的result_format核对；local-patches-v1允许空edits，'
+                     '不要求模型输出全窗或指纹，程序负责重建；旧格式仍检查覆盖与指纹，'
+                     if root.name == 'talk_finalize' else '核验覆盖与指纹后')
     review_line = (
         f'沿用原输入、原模型、已有结果和CLI回执。\n检查分片进度，有候选则实质语义审核后accept；'
         f'有空位则按原合同补派未启动片或处理明确可重试的失败片；全部通过后{finish_steps}。'
@@ -144,7 +147,7 @@ def supervise(config, state, session, root, now, *, key='coordinator_watch', act
         if key == 'audience_watch' and author else
         f'执行路由未知，不得派发新分片；如既有结果全部通过则{finish_steps}。'
         if key == 'audience_watch' else
-        f'沿用原输入、原模型和已有分片结果。\n检查分片进度，未完成分片通过task派发给plan.json指定的subagent写入对应result路径，核验覆盖与指纹后{finish_steps}。'
+         f'沿用原输入、原模型和已有分片结果。\n检查分片进度，未完成分片通过task派发给plan.json指定的subagent写入对应result路径，{result_checks}{finish_steps}。'
     )
     if native:
         review_line = (

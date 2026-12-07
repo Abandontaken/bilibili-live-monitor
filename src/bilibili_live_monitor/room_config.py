@@ -64,7 +64,7 @@ def reload_plan(previous, incoming):
         if not isinstance(workflow, dict):
             raise ValueError('session_workflow必须是对象')
         for key in ('publish', 'model', 'final_model', 'final_subagent', 'final_concurrency',
-                    'warehouse_database', 'talk_shard_max_windows', 'talk_revert_non_high_edits',
+                    'warehouse_database', 'talk_shard_max_windows', 'talk_revert_non_high_edits', 'talk_local_patches',
                     'asr_max_concurrent', 'asr_lock_dir'):
             workflow.pop(key, None)
         return result
@@ -73,7 +73,7 @@ def reload_plan(previous, incoming):
                          'direct_handshake_interval/audio_bitrate/recording_segment_seconds/max_rooms）'
                          '及session_workflow的可热加载字段（publish/model/final_model/final_subagent/'
                          'final_concurrency/warehouse_database/talk_shard_max_windows/'
-                         'talk_revert_non_high_edits/asr_max_concurrent/asr_lock_dir）；其他设置需要重启')
+                         'talk_revert_non_high_edits/talk_local_patches/asr_max_concurrent/asr_lock_dir）；其他设置需要重启')
     from .session_workflow import validate_settings
     workflow = incoming.get('session_workflow', {})
     publish = workflow.get('publish', {})
