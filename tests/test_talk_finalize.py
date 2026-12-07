@@ -154,6 +154,34 @@ def test_patch_prompts_preserve_sparse_contract_for_native_and_hydrogen(setup, m
     assert '原样保留 seq 整数、fingerprint' not in packet.read_text()
 
 
+def test_sessions_policy_is_read_when_freezing_and_cannot_change_existing_plans(setup, tmp_path, monkeypatch):
+    from bilibili_live_monitor.talk_patches import FORMAT
+
+    config, _ = setup
+    registry = tmp_path / 'components.json'
+    policy = tmp_path / 'talk_finalize_policy.json'
+    monkeypatch.setenv('BILI_DEPLOYMENT_REGISTRY', str(registry))
+
+    def plan_at(name, **overrides):
+        directory = tmp_path / name
+        directory.mkdir(exist_ok=True)
+        return module.prepare({**config, **overrides, 'workspace': str(directory)})
+
+    legacy = plan_at('legacy')
+    assert all('result_format' not in s for s in legacy['shards'])
+    policy.write_text('{"talk_local_patches": true}')
+    local = plan_at('local')
+    assert all(s['result_format'] == FORMAT for s in local['shards'])
+    assert plan_at('legacy') == legacy
+    policy.write_text('{"talk_local_patches": false}')
+    assert all('result_format' not in s for s in plan_at('restored', talk_local_patches=True)['shards'])
+    policy.write_text('{"talk_local_patches": "false"}')
+    assert plan_at('local') == local
+    with pytest.raises(ValueError, match='终审策略'):
+        plan_at('invalid')
+    assert not (tmp_path / 'invalid/talk_finalize/plan.json').exists()
+
+
 @pytest.mark.parametrize('legacy', [False, True])
 def test_danmaku_is_time_scoped_and_nickname_drift_preserves_finalization(setup, monkeypatch, legacy):
     config, segments = setup
