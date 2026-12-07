@@ -25,15 +25,33 @@ def test_antigravity_packet_and_fixed_one_shot_command(tmp_path):
     (0, 'SUCCESS', True, True), (3, 'ERROR', True, False), (0, 'ERROR', True, False), (0, 'SUCCESS', False, False),
 ])
 def test_antigravity_requires_terminal_success_and_a_candidate(tmp_path, code, status, has_file, valid):
-    stdout, candidate = tmp_path / 'stdout.json', tmp_path / 'candidate.json'
+    stdout, candidate, events = (tmp_path / n for n in ('stdout.json', 'candidate.json', 'events.log'))
     stdout.write_text(json.dumps({'status': status, 'conversation_id': 'test-session'}))
+    events.write_text(f'I1207 10:35:51.985046 1 model_resolver.go:107] Resolving model {cli.AGY_MODEL}\n')
     if has_file:
         candidate.write_text('{"reviews":[]}')
     if valid:
-        assert cli.agy_candidate(stdout, candidate, code)[1] == {'reviews': []}
+        assert cli.agy_candidate(stdout, candidate, events, code)[1] == {'reviews': []}
     else:
         with pytest.raises(ValueError):
-            cli.agy_candidate(stdout, candidate, code)
+            cli.agy_candidate(stdout, candidate, events, code)
+
+
+@pytest.mark.parametrize('resolved', ['', 'gemini-4-neon-high', f'{cli.AGY_MODEL}\ngemini-4-neon-high'])
+def test_antigravity_rejects_missing_or_unexpected_resolution(tmp_path, resolved):
+    stdout, candidate, events = (tmp_path / n for n in ('stdout.json', 'candidate.json', 'events.log'))
+    stdout.write_text('{"status":"SUCCESS","conversation_id":"test-session"}')
+    candidate.write_text('{"reviews":[]}')
+    events.write_text(''.join(f'I1207 10:35:51 1 model_resolver.go:107] Resolving model {m}\n'
+                              for m in resolved.splitlines()))
+    with pytest.raises(ValueError, match='模型解析'):
+        cli.agy_candidate(stdout, candidate, events, 0)
+
+
+def test_antigravity_migration_is_refused_even_with_existing_session_pins(tmp_path):
+    config = tmp_path / 'not-opened.json'
+    assert route.apply(config, 'p/m', cli.AGY_BACKEND, migrate_live=True)[0] == 1
+    assert route.schedule(config, 'p/m', cli.AGY_BACKEND, '2100-01-01T00:00:00Z', migrate_live=True)[0] == 1
 
 
 def test_antigravity_preflight_requires_pinned_model_in_account(monkeypatch, tmp_path):

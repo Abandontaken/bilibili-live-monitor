@@ -456,6 +456,10 @@ def show(config_path):
 
 def apply(config_path, model, subagent, *, migrate_live=False, canary_enabled=True, dry_run=False, executor_model=None):
     """返回 (退出码, 结果)。预检或 reload 失败时恢复原配置，不留下半生效状态。"""
+    from .cursor_finalize import AGY_BACKEND
+
+    if subagent == AGY_BACKEND and migrate_live:
+        return 1, {'applied': False, 'reason': 'Antigravity 只切换新场次；既有场次的固定运行版本不可迁移'}
     config_path = Path(config_path).resolve()
     current = read_json(config_path)
     settings = current.get('session_workflow')
@@ -529,6 +533,10 @@ def apply(config_path, model, subagent, *, migrate_live=False, canary_enabled=Tr
 def schedule(config_path, model, subagent, run_at, *, migrate_live=False, canary_enabled=True,
              misfire_policy='run_immediately', dry_run=False, executor_model=None):
     """经本机 Process Launcher 在 run_at 执行同一条 set；dry_run 只返回载荷，但仍会做预检。"""
+    from .cursor_finalize import AGY_BACKEND
+
+    if subagent == AGY_BACKEND and migrate_live:
+        return 1, {'registered': False, 'reason': 'Antigravity 只切换新场次；既有场次的固定运行版本不可迁移'}
     try:
         moment = datetime.fromisoformat(run_at)
     except ValueError:
