@@ -202,6 +202,39 @@ def test_preflight_reads_opencode_settings_from_session_workflow(tmp_path, monke
     assert requests[0][1]['Authorization'].startswith('Basic ')
 
 
+def test_explicit_executor_model_reaches_canary_independently_of_coordinator(tmp_path, monkeypatch):
+    monkeypatch.setattr(route, 'agent_model', lambda *_: ['worker-provider', 'worker'])
+    calls = []
+    monkeypatch.setattr(route, 'canary', lambda *args: calls.append(args[1:4]) or {'passed': True})
+    report = route.preflight({}, 'parent-provider/parent', 'worker-agent', True, tmp_path, 'worker-provider/worker')
+    assert report['ok']
+    assert calls == [('parent-provider/parent', 'worker-agent', ('worker-provider', 'worker'))]
+
+
+@pytest.mark.parametrize('registered', [None, [None, None], ['worker-provider', 'wrong']])
+def test_executor_model_mismatch_blocks_switch_before_writing(tmp_path, monkeypatch, registered):
+    config, _ = _workspace(tmp_path)
+    original = config.read_bytes()
+    monkeypatch.setattr(route, 'preview_validation', lambda *_: {'ok': True})
+    monkeypatch.setattr(route, 'agent_model', lambda *_: registered)
+    monkeypatch.setattr(route, 'canary', lambda *_: pytest.fail('unexpected canary'))
+    monkeypatch.setattr(route, 'reload_api', lambda *_: pytest.fail('unexpected reload'))
+    for dry_run in (True, False):
+        code, result = route.apply(config, 'parent-provider/parent', 'worker-agent', dry_run=dry_run,
+                                   executor_model='worker-provider/worker')
+        assert code == 1 and result['preflight']['checks']['executor_model_matches'] is False
+    assert config.read_bytes() == original
+
+
+@pytest.mark.parametrize(('subagent', 'model', 'parallel'), [
+    ('native', 'missing-provider', True), ('cursor_cli_grok', 'worker-provider/worker', True),
+    ('native', 'worker-provider/worker', False),
+])
+def test_invalid_executor_assertion_rejected_without_lookup(tmp_path, monkeypatch, subagent, model, parallel):
+    monkeypatch.setattr(route, 'agent_model', lambda *_: pytest.fail('unexpected lookup'))
+    assert not route.preflight({'finalize_parallel': parallel}, 'p/m', subagent, False, tmp_path, model)['ok']
+
+
 def test_schedule_persists_command_with_explicit_source(tmp_path, monkeypatch):
     config, _ = _workspace(tmp_path)
     _stub(monkeypatch)
@@ -229,6 +262,23 @@ def test_schedule_persists_command_with_explicit_source(tmp_path, monkeypatch):
                           migrate_live=True, dry_run=True)[1]['payload'] == payload
     assert len(payloads) == 1
     assert route.schedule(config, 'm', 'a', '2000-01-01T00:00:00-08:00')[0] == 1
+
+
+def test_schedule_cli_preserves_executor_assertion_for_execution(tmp_path, monkeypatch, capsys):
+    from argparse import ArgumentParser
+
+    config, _ = _workspace(tmp_path)
+    monkeypatch.setattr(route, 'preview_validation', lambda *_: {'ok': True})
+    monkeypatch.setattr(route, 'agent_model', lambda *_: ['worker-provider', 'worker'])
+    parser = ArgumentParser()
+    route.configure_parser(parser.add_subparsers())
+    args = parser.parse_args(['final-model', 'schedule', '--config', str(config), '--model', 'p/m',
+                              '--subagent', 'worker-agent', '--executor-model', 'worker-provider/worker',
+                              '--at', '2100-01-01T00:00:00+00:00', '--dry-run'])
+    assert route.main(args) == 0
+    assert json.loads(capsys.readouterr().out)['payload']['command'][-2:] == [
+        '--executor-model', 'worker-provider/worker',
+    ]
 
 
 def test_schedule_reports_failure_when_readback_lacks_diagnostic_opt_out(tmp_path, monkeypatch):
