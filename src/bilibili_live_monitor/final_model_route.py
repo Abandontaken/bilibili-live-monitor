@@ -307,19 +307,29 @@ def command_ok(command, needle=None):
     return result.returncode == 0 and (needle is None or needle in text), text.strip()[:200]
 
 
-def preflight(settings, model, subagent, canary_enabled, receipts):
+def preflight(settings, model, subagent, canary_enabled, receipts, executor_model=None):
     """切换前确认目标可用。CLI 分片后端只核对 Launcher、并行开关与对应 CLI，不探测总协调模型。"""
     report = {'model': model, 'subagent': subagent, 'checks': {}}
     checks = report['checks']
+    expected = None
+    if executor_model is not None:
+        report['executor_model'] = executor_model
+        expected = executor_model.split('/')
+        if len(expected) != 2 or not all(expected) or any(char.isspace() for char in executor_model):
+            return {**report, 'ok': False, 'reason': '--executor-model 需要 provider/model'}
+        if subagent in cli_backends() or settings.get('finalize_parallel', True) is not True:
+            return {**report, 'ok': False, 'reason': '--executor-model 需要启用并行分片的 OpenCode 原生 agent'}
     if subagent not in cli_backends():
         try:
             checks['agent_model'] = agent_model(settings, subagent)
             checks['agent_registered'] = checks['agent_model'] is not None
         except (urllib.error.URLError, OSError, ValueError, KeyError) as error:
             checks.update(agent_registered=False, error=f'{type(error).__name__}: {error}'[:200])
-        if canary_enabled and checks['agent_registered']:
+        if expected is not None:
+            checks['executor_model_matches'] = checks.get('agent_model') == expected
+        if canary_enabled and checks['agent_registered'] and checks.get('executor_model_matches', True):
             registered = checks['agent_model']
-            expected_child = tuple(registered) if registered and all(registered) else tuple(model.split('/', 1))
+            expected_child = tuple(expected or registered) if registered and all(registered) else tuple(model.split('/', 1))
             report['canary'] = canary(settings, model, subagent, expected_child, receipts)
             checks['canary'] = report['canary']['passed']
     else:
@@ -330,7 +340,8 @@ def preflight(settings, model, subagent, canary_enabled, receipts):
         else:
             checks['cli_installed'], checks['cli_output'] = command_ok([str(Path.home() / '.grok/bin/grok'), '--version'])
             checks['note'] = '仅确认 Grok Build CLI 可执行，登录态未验证；总协调模型未探测'
-    required = ('agent_registered', 'canary', 'launcher', 'finalize_parallel', 'cli_logged_in', 'cli_installed')
+    required = ('agent_registered', 'executor_model_matches', 'canary', 'launcher', 'finalize_parallel',
+                'cli_logged_in', 'cli_installed')
     report['ok'] = all(checks[key] is True for key in required if key in checks)
     return report
 
@@ -437,7 +448,7 @@ def show(config_path):
             'latest_set_receipt': latest and {key: latest.get(key) for key in ('model', 'subagent', 'at', 'rolled_back')}}
 
 
-def apply(config_path, model, subagent, *, migrate_live=False, canary_enabled=True, dry_run=False):
+def apply(config_path, model, subagent, *, migrate_live=False, canary_enabled=True, dry_run=False, executor_model=None):
     """返回 (退出码, 结果)。预检或 reload 失败时恢复原配置，不留下半生效状态。"""
     config_path = Path(config_path).resolve()
     current = read_json(config_path)
@@ -450,7 +461,7 @@ def apply(config_path, model, subagent, *, migrate_live=False, canary_enabled=Tr
     validation = preview_validation(current, {**current, 'session_workflow': {**settings, **after}})
     if validation['ok'] is False:
         return 1, {'applied': False, 'reason': '服务端会拒绝这份配置', 'validation': validation}
-    pre = preflight(settings, model, subagent, canary_enabled and not dry_run, receipts_dir(config_path))
+    pre = preflight(settings, model, subagent, canary_enabled and not dry_run, receipts_dir(config_path), executor_model)
     plan = {'config': str(config_path), 'after': after, 'validation': validation, 'preflight': pre,
             'other_unfinished': 0}
     if dry_run:
@@ -510,7 +521,7 @@ def apply(config_path, model, subagent, *, migrate_live=False, canary_enabled=Tr
 
 
 def schedule(config_path, model, subagent, run_at, *, migrate_live=False, canary_enabled=True,
-             misfire_policy='run_immediately', dry_run=False):
+             misfire_policy='run_immediately', dry_run=False, executor_model=None):
     """经本机 Process Launcher 在 run_at 执行同一条 set；dry_run 只返回载荷，但仍会做预检。"""
     try:
         moment = datetime.fromisoformat(run_at)
@@ -529,11 +540,12 @@ def schedule(config_path, model, subagent, run_at, *, migrate_live=False, canary
     validation = preview_validation(current, {**current, 'session_workflow': {**settings, **after}})
     if validation['ok'] is False:
         return 1, {'registered': False, 'reason': '服务端会拒绝这份配置', 'validation': validation}
-    pre = preflight(settings, model, subagent, False, receipts_dir(config_path))
+    pre = preflight(settings, model, subagent, False, receipts_dir(config_path), executor_model)
     if not pre['ok']:
         return 1, {'registered': False, 'reason': '排程前预检未通过', 'preflight': pre}
     command = [sys.executable, '-m', 'bilibili_live_monitor', 'final-model', 'set', '--config', str(config_path),
                '--model', model, '--subagent', subagent]
+    command += ['--executor-model', executor_model] if executor_model is not None else []
     command += ['--migrate-live'] if migrate_live else []
     command += ['--no-canary'] if not canary_enabled else []
     label = f'{JOB_LABEL_PREFIX}{subagent}_{moment.astimezone().strftime("%Y%m%dT%H%M")}'
@@ -639,6 +651,7 @@ def configure_parser(commands):
     parser.add_argument('--config', required=True, type=Path, help='实例的自动化配置文件（含 session_workflow）')
     parser.add_argument('--model', help='目标 provider/model，即总协调模型；set 与 schedule 必填')
     parser.add_argument('--subagent', help='目标 final_subagent，OpenCode agent 名或 CLI 分片后端名；set 与 schedule 必填')
+    parser.add_argument('--executor-model', help='set/schedule：断言原生分片 agent 的 provider/model，可与总协调模型不同')
     parser.add_argument('--migrate-live', action='store_true', help='同时改写尚未提交终审的在播场次 config.json')
     parser.add_argument('--no-canary', action='store_true', help='跳过真实模型 canary，只做 agent 存在性检查')
     parser.add_argument('--dry-run', action='store_true',
@@ -650,6 +663,9 @@ def configure_parser(commands):
 
 
 def main(args):
+    if args.executor_model is not None and args.action not in ('set', 'schedule'):
+        print('--executor-model 只适用于 set 与 schedule', file=sys.stderr)
+        return 1
     if args.action in ('set', 'schedule') and not (args.model and args.subagent):
         print('set 与 schedule 需要 --model 与 --subagent', file=sys.stderr)
         return 1
@@ -661,11 +677,11 @@ def main(args):
             code, result = 0, show(args.config)
         elif args.action == 'set':
             code, result = apply(args.config, args.model, args.subagent, migrate_live=args.migrate_live,
-                                 canary_enabled=not args.no_canary, dry_run=args.dry_run)
+                                 canary_enabled=not args.no_canary, dry_run=args.dry_run, executor_model=args.executor_model)
         elif args.action == 'schedule':
             code, result = schedule(args.config, args.model, args.subagent, args.at, migrate_live=args.migrate_live,
                                    canary_enabled=not args.no_canary, misfire_policy=args.misfire_policy,
-                                   dry_run=args.dry_run)
+                                    dry_run=args.dry_run, executor_model=args.executor_model)
         else:
             code, result = rollback(args.config, args.receipt, dry_run=args.dry_run)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
