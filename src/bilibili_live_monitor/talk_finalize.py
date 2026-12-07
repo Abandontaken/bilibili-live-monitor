@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import os
 import shlex
 import sqlite3
 from difflib import SequenceMatcher
@@ -79,6 +80,22 @@ def frozen(config):
     return _plan_id(config, windows, cutoff, _chat(config, source, cutoff)), windows
 
 
+def local_patches_enabled(config):
+    """Read the sessions policy at plan creation, independently of capture."""
+    registry = os.environ.get('BILI_DEPLOYMENT_REGISTRY')
+    if registry:
+        try:
+            policy = json.loads(Path(registry).with_name('talk_finalize_policy.json').read_text())
+        except FileNotFoundError:
+            pass
+        else:
+            if (not isinstance(policy, dict) or set(policy) != {'talk_local_patches'}
+                    or type(policy['talk_local_patches']) is not bool):
+                raise ValueError('终审策略须包含布尔 talk_local_patches')
+            return policy['talk_local_patches']
+    return config.get('talk_local_patches', False)
+
+
 def prepare(config):
     from .talk_patches import FORMAT
 
@@ -101,6 +118,7 @@ def prepare(config):
         if not matches:
             raise ValueError('杂谈冻结输入已变化')
         return plan
+    use_local_patches = local_patches_enabled(config)
     ident, windows, chat, cutoff, wh_used = frozen_input(config)
     max_windows = config.get('talk_shard_max_windows', 18)
     if type(max_windows) is not int or max_windows < 1:
@@ -121,7 +139,7 @@ def prepare(config):
                        'danmaku': [m for m in chat if lower <= epoch(m['at']) <= upper]}
             atomic_json(source, payload)
             shard = {'input': str(source), 'input_sha256': digest(payload), 'result': str(result)}
-            if config.get('talk_local_patches', False):
+            if use_local_patches:
                 shard['result_format'] = FORMAT
             shards.append(shard)
             shard_index += 1
