@@ -259,8 +259,8 @@ def advance(config, state, now):
             else:
                 from .finalize_lifecycle import music_work, supervise
                 root = workspace / 'finalize'
-                actionable = (lambda: music_work(root)) if config.get('final_subagent') in (
-                    'grok_build_cli', 'cursor_cli_grok') else None
+                from .cursor_finalize import BACKENDS
+                actionable = (lambda: music_work(root)) if config.get('final_subagent') in BACKENDS else None
                 supervise(config, state, state['final_session'], root, now, actionable=actionable)
             return
         if ai_control(config, 'status', session=state['final_session']).get('type') in ('busy', 'retry'):
