@@ -1,4 +1,8 @@
-"""接纳已退出的独立 Antigravity 恢复候选，使用场次锁定版本的校验器。"""
+"""接纳已退出的独立 Antigravity 恢复候选，使用场次锁定版本的校验器。
+
+人工恢复 bundle 的可信性依赖操作者提供的完整证据链（候选、stdout、事件日志、退出码、输入）；
+脚本只校验证据自洽与合同一致，不重新执行模型。
+"""
 
 import argparse
 import fcntl
@@ -20,6 +24,21 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def original_receipt_error(original, shard_id, plan_id):
+    """返回人工恢复入口拒绝该原回执的原因；None 表示可继续。"""
+    if original.get('state') not in ('failed', 'interrupted') or not original.get('ended_at'):
+        return '原分片不是已退出的失败或中断状态'
+    if (original.get('shard') != shard_id or original.get('plan_id') != plan_id
+            or original.get('backend') != AGY_BACKEND
+            or not re.fullmatch(r'[0-9a-f]{32}', original.get('token', ''))):
+        return '原分片身份不符'
+    if original.get('window_recovery_sha256') or original.get('window_recovery_parent'):
+        return '逐窗恢复分片须走 retry 合同，不经人工恢复入口接纳'
+    if not original.get('pgid') or group_exists(original['pgid']):
+        return '原进程组状态不允许独立恢复'
+    return None
+
+
 def accept_recovery(config, shard_id, plan_id, bundle, model, *, apply=False, project_revision=False):
     root, plan, shard = context(config, 'talk_finalize', shard_id)
     if plan['id'] != plan_id or shard['result_format'] != FORMAT:
@@ -33,12 +52,9 @@ def accept_recovery(config, shard_id, plan_id, bundle, model, *, apply=False, pr
         require_running('sessions')
         original_bytes = receipt.read_bytes()
         original = json.loads(original_bytes)
-        if (original.get('state') not in ('failed', 'interrupted') or not original.get('ended_at')
-                or original.get('shard') != shard_id or original.get('plan_id') != plan_id
-                or original.get('backend') != AGY_BACKEND
-                or not re.fullmatch(r'[0-9a-f]{32}', original.get('token', ''))
-                or not original.get('pgid') or group_exists(original['pgid'])):
-            raise ValueError('原分片不是已退出且可独立恢复的 Antigravity 分片')
+        error = original_receipt_error(original, shard_id, plan_id)
+        if error:
+            raise ValueError(error)
         try:
             os.kill(original['adapter_pid'], 0)
         except ProcessLookupError:
@@ -90,14 +106,18 @@ def accept_recovery(config, shard_id, plan_id, bundle, model, *, apply=False, pr
             'model': model, 'cli_resolved_model': model, 'exit_code': 0,
             'result_event': {'status': 'SUCCESS', 'conversation_id': conversation},
             'original_receipt_sha256': sha(original_bytes), 'original_receipt': str(archive),
+            'candidate_sha256': sha(json.dumps(candidate, sort_keys=True, ensure_ascii=False).encode()),
             'evidence_sha256': {name: sha(data) for name, data in artifacts.items()},
         }
         if projection:
             manifest['projection'] = projection
         worker_candidate = runs / f'{shard_id}.result.json'
+        existing_manifest = audit / 'manifest.json'
+        if existing_manifest.is_file() and json.loads(existing_manifest.read_bytes()) != manifest:
+            raise ValueError('已归档清单与本次恢复证据不符')
         for path in (result, worker_candidate):
-            if path.exists() and (not (audit / 'manifest.json').is_file() or json.loads(path.read_bytes()) != candidate):
-                raise ValueError('已存在未关联或不同的候选结果')
+            if path.exists() and json.loads(path.read_bytes()) != candidate:
+                raise ValueError('已存在不同的候选结果')
         if not apply:
             return {**manifest, 'state': 'validated', 'edits': len(candidate['edits'])}
 
@@ -130,6 +150,12 @@ def main():
     if not os.environ.get('BILI_RELEASE_ROOT') or not os.environ.get('BILI_TASK_PIN'):
         parser.error('必须使用场次固定的部署与解释器')
     config = load_config(args.config)
+    marker = Path(config['workspace']) / 'deployment.json'
+    if not marker.is_file():
+        raise SystemExit('场次缺少 deployment.json 固定标记')
+    env_pin = os.environ.get('BILI_TASK_PIN')
+    if env_pin and Path(env_pin).resolve() != marker.resolve():
+        raise SystemExit('BILI_TASK_PIN 不属于当前场次')
     check_task(config, 'sessions')
     print(json.dumps(accept_recovery(config, args.shard, args.plan_id, args.bundle, args.model, apply=args.apply,
                                      project_revision=args.project_revision),

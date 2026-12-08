@@ -250,6 +250,18 @@ def cli_command(state, prompt, runs, *, lyrics=None):
     return command
 
 
+def _lyrics_snapshot(config, cwd):
+    """把歌词库快照复制进分片隔离目录；分片只能改副本，原库不受 --add-dir 影响。"""
+    from .local_lyrics import library_root
+
+    root = library_root(config)
+    if not (root / 'index.jsonl').is_file():
+        return None
+    destination = cwd / 'lyrics-library'
+    shutil.copytree(root, destination)
+    return destination
+
+
 def agy_packet(scratch, shard, kind, revision_packet=None, *, window_recovery=False, lyrics=None):
     """只给 CLI 本片数据及执行合同，不传生产路径或整场上下文。"""
     from .talk_patches import FORMAT, RULES
@@ -268,7 +280,7 @@ def agy_packet(scratch, shard, kind, revision_packet=None, *, window_recovery=Fa
                 row['name'] = authors[row['id']]
         atomic_json(source, data)
         if lyrics is not None:
-            permissions = (f'只允许读本题、本片输入和本地歌词库 {lyrics}，只写候选。不要联网或调用其他模型。'
+            permissions = (f'只允许读本题、本片输入和歌词库快照 {lyrics}，只写候选。不要联网或调用其他模型。'
                            f'优先按需查 {lyrics / "index.jsonl"} 和 {lyrics / "songs"}；可用只读 rg 找短歌词。'
                            '不要读完整库。ready 可用，partial 只支持已有唱词，missing 只作歌名线索。'
                            '实际匹配的作品另列 song_sources（title、work_id、source），不登记来源。'
@@ -507,22 +519,25 @@ def worker(config, kind, shard_id, token):
         agy = state.get('backend') == AGY_BACKEND
         cwd = runs
         lyrics = None
-        if agy:
-            cwd = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix='bili-agy-'))).resolve()
-            revision = state.get('revision')
-            if revision:
-                prior = runs / 'revisions' / shard_id / revision['parent_token'] / output.name
-                packet = {'previous': json.loads(prior.read_text()), 'feedback': revision['feedback']}
-            if kind == 'finalize':
-                from .local_lyrics import library_root
-                root_lyrics = library_root(config)
-                if (root_lyrics / 'index.jsonl').is_file():
-                    lyrics = root_lyrics
-            prompt, candidate_path = agy_packet(cwd, shard, kind, packet,
-                                                window_recovery=bool(recovery_parent), lyrics=lyrics)
-        else:
-            prompt.write_text(worker_prompt(config, root, shard, output, kind, read_only=grok))
-        command = cli_command(state, prompt, runs, lyrics=lyrics)
+        try:
+            if agy:
+                cwd = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix='bili-agy-'))).resolve()
+                revision = state.get('revision')
+                if revision:
+                    prior = runs / 'revisions' / shard_id / revision['parent_token'] / output.name
+                    packet = {'previous': json.loads(prior.read_text()), 'feedback': revision['feedback']}
+                if kind == 'finalize':
+                    lyrics = _lyrics_snapshot(config, cwd)
+                prompt, candidate_path = agy_packet(cwd, shard, kind, packet,
+                                                    window_recovery=bool(recovery_parent), lyrics=lyrics)
+            else:
+                prompt.write_text(worker_prompt(config, root, shard, output, kind, read_only=grok))
+            command = cli_command(state, prompt, runs, lyrics=lyrics)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            state.update(state='failed', ended_at=time.time(),
+                         error=f'packet_build_failed:{type(error).__name__}')
+            atomic_json(path, state)
+            return state
         env = os.environ.copy()
         if grok:
             env.pop('XAI_API_KEY', None)
