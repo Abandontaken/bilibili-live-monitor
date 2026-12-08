@@ -1,4 +1,5 @@
 """终审生命周期：程序接续idle协调、完成后有界排空；不依赖agent临时定时脚本。"""
+import fcntl
 import json
 import subprocess
 from pathlib import Path
@@ -61,6 +62,12 @@ def drain(config, state, session, now, *, key='final_cleanup', children=True):
     return stop_ai(config, session, children=children)
 
 
+def supervise_talk(config, state, session, root, now):
+    with (Path(root) / 'wake.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return supervise(config, state, session, root, now)
+
+
 def supervise(config, state, session, root, now, *, key='coordinator_watch', actionable=None, self_wake=False):
     """锁由runner/watch持有。先落发送意图；结果不明只对账，绝不盲目重投。"""
     from .session_budget import check_budget
@@ -85,7 +92,7 @@ def supervise(config, state, session, root, now, *, key='coordinator_watch', act
     interval = CRM_WAKE_INTERVAL if crm else WAKE_INTERVAL
     if now - watch['last_wake_at'] < interval:
         return
-    if now - watch.get('last_check_at', -float('inf')) < (interval if crm else 60):
+    if not self_wake and now - watch.get('last_check_at', -float('inf')) < (interval if crm else 60):
         return
     watch['last_check_at'] = now
     ready, dispatchable, capacity = actionable() if by_action else ([], [], 0)
@@ -170,7 +177,8 @@ def supervise(config, state, session, root, now, *, key='coordinator_watch', act
     if root.name == 'talk_finalize' and config.get('final_subagent') == AGY_BACKEND:
         from .talk_wake import instructions
         plan = json.loads((root / 'plan.json').read_text())
-        wake_help = instructions(config, plan['id'], session, final_auto=not self_wake and watch['attempts'] + 1 >= MAX_WAKES)
+        wake_help = instructions(config, plan['id'], session,
+                                 final_auto=watch['attempts'] + int(not self_wake) >= MAX_WAKES)
     prompt.write_text(f'''{marker}
 继续原终审计划 {root / 'plan.json'}。读取本目录原prompt.md及instructions（如有），{review_line}不要重跑成功片，不手写completed，不改原稿、边界或URL。
 {wake_help or '程序负责回访，不创建定时任务；busy时无需自行排timer。'}证据不足保留未知，不等待操作者作可逆的技术判断。真实不可恢复阻塞明确报告。

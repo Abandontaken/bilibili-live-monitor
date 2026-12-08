@@ -359,6 +359,7 @@ input.danmaku是同场同期弹幕（m:ID），input.events是同场同期送礼
 '''
     if config.get('final_subagent') == AGY_BACKEND:
         from .talk_wake import instructions
+        prompt = prompt.replace('不轮询、不 sleep、不设定时任务', '不轮询、不 sleep；等待 CLI 退出时可用下文专用自约入口')
         prompt = prompt.replace('禁止定时任务、外发消息', '除下文专用回访入口外禁止定时任务；禁止外发消息')
         prompt += '\n' + instructions(config, plan['id'], session)
     dispatch({**config, 'model': config.get('final_model', config['model'])},

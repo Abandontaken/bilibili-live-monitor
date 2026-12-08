@@ -1,3 +1,4 @@
+import fcntl
 import json
 import time
 from types import SimpleNamespace
@@ -20,14 +21,16 @@ def setup(tmp_path):
 def test_self_wake_after_last_background_wake(tmp_path, monkeypatch):
     root, config = setup(tmp_path)
     journal = root / 'supervision.json'
-    journal.write_text(json.dumps({'attempts': 3, 'last_wake_at': 500}))
+    journal.write_text(json.dumps({'attempts': 3, 'last_wake_at': 500, 'last_check_at': 999}))
     monkeypatch.setattr(finalize_lifecycle, 'ai_control',
                         lambda *a, **kw: True if a[1] == 'submitted' else {'type': 'idle'})
     sends = []
     monkeypatch.setattr(finalize_lifecycle.subprocess, 'run',
                         lambda cmd, **kw: sends.append(cmd) or SimpleNamespace(returncode=0, stdout='', stderr=''))
     monkeypatch.setattr(talk_wake, '_schedule', lambda *a: {'state': 'scheduled'})
-    assert talk_wake.run(config, 'wake', 'plan', 'session', now=1000)['state'] == 'handoff_accepted'
+    with (tmp_path / 'workflow.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert talk_wake.run(config, 'wake', 'plan', 'session', now=1000)['state'] == 'handoff_accepted'
     state = json.loads(journal.read_text())
     assert state['attempts'] == 3 and state['self_attempts'] == 1
     assert sends[0][sends[0].index('--session-id') + 1] == 'session'
