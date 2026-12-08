@@ -15,7 +15,19 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+try:
+    from orjson import loads as _orjson_loads
+
+    def json_loads(payload):
+        try:
+            return _orjson_loads(payload)
+        except ValueError:
+            return json.loads(payload)
+except ImportError:  # pragma: no cover - 环境未装 orjson 时退回标准库
+    json_loads = json.loads
+
 from .activity_summary import gift_observations, summarize_gifters
+from .gift_identity_overrides import apply_gift_identity_overrides
 from .gift_value import gift_text, value_fields
 from .live_share import atomic_json
 from .live_share_control import load_config, state_at_cutoff
@@ -70,6 +82,20 @@ def _load_identity_dictionary(path):
     with closing(open_readonly_sqlite(path)) as wh:
         wh.execute('BEGIN')
         return _read_identity_dictionary(wh, include_crc=False)[:3]
+
+
+def _load_crc_index(path):
+    """匿名弹幕 CRC32 → UID 候选索引；与礼物 md5/头像索引同源。"""
+    with closing(open_readonly_sqlite(path)) as wh:
+        wh.execute('BEGIN')
+        columns = {row[1] for row in wh.execute('PRAGMA table_info(dim_users)')}
+        if 'uid_crc32' not in columns:
+            return {}
+        index: dict[str, list[int]] = {}
+        for uid, crc_val in wh.execute('SELECT uid, uid_crc32 FROM dim_users WHERE uid_crc32 IS NOT NULL ORDER BY uid'):
+            if isinstance(crc_val, str) and crc_val:
+                index.setdefault(crc_val.lower(), []).append(int(uid))
+        return index
 
 
 def _load_blind_box_assignments(
@@ -533,14 +559,11 @@ class _SummaryInput:
             if not bounded or epoch(row[1]) <= self.cutoff:
                 yield row
 
-    def rows(self):
-        if not self.has_gift:
-            return
+    def _group_specs(self):
         raw_filter = " AND (command IS NULL OR command='' OR command IN (" + ','.join(
             "'" + cmd + "'" for cmd in _GIFT_RAW_COMMANDS) + ')'
         if self.linked:
             raw_filter += " OR substr(command,1,9)='DANMU_MSG'"
-        yield 'raw', self._rows('raw_events', 'received_utc', 'command', raw_filter + ')', bounded=not self.linked)
         # 非礼物只给礼物提供 UID/昵称回退；仅待消解弹幕需要原文做 CRC32 匹配。
         # 用 -> 保留 JSON 布尔/数字/字符串类型（json_extract 会将布尔变成数字）。
         use_full = "kind='gift'"
@@ -554,31 +577,44 @@ class _SummaryInput:
             'identity_status', data -> '$.identity_status', 'sender_hidden', data -> '$.sender_hidden',
             'sender_uid', data -> '$.sender_uid', 'author', data -> '$.author',
             'gift', json_object('sender_uid', data -> '$.gift.sender_uid')) END'''
-        yield 'items', self._rows('timeline', 'at_utc', 'kind', " AND (kind='gift'" + relevant + ')',
-                                  bounded=not self.linked, payload=payload)
+        yield 'raw', 'raw_events', 'received_utc', 'command', raw_filter + ')', not self.linked, 'data'
+        yield 'items', 'timeline', 'at_utc', 'kind', " AND (kind='gift'" + relevant + ')', not self.linked, payload
 
-    def fingerprint(self):
+    def fingerprint_and_source(self, *, decode=True):
+        """按组单遍扫描：始终产出字节流指纹；decode=True 时同遍解码出 source。
+
+        指纹字节流与旧实现完全一致（SQL 顺序 raw→items）；warm 路径用 decode=False
+        跳过解码，freshness 未失效时不再付出 json.loads 的代价。
+        """
+        if not self.has_gift:
+            result = hashlib.sha256()
+            for group in ('raw', 'items'):
+                result.update(group.encode() + b'\0')
+            return result.hexdigest(), ({'raw': [], 'items': [], 'segments': []} if decode else None)
         result = hashlib.sha256()
-        for group, rows in self.rows():
+        collected: dict[str, list] = {'raw': [], 'items': []}
+        for group, table, at, field, extra, bounded, payload in self._group_specs():
             result.update(group.encode() + b'\0')
-            for ident, at, kind, payload in rows:
-                result.update(encoded([ident, at, kind, len(payload)]) + b'\0')
-                result.update(payload)
-        return result.hexdigest()
-
-    def source(self):
-        source = {'raw': [], 'items': [], 'segments': []}
-        for group, rows in self.rows():
-            for ident, at, kind, payload in sorted(rows):
-                data = json.loads(payload)
+            for ident, at_val, kind, blob in self._rows(table, at, field, extra, bounded=bounded, payload=payload):
+                payload_bytes = bytes(blob or b'')
+                result.update(encoded([ident, at_val, kind, len(payload_bytes)]) + b'\0')
+                result.update(payload_bytes)
+                if decode:
+                    collected[group].append((ident, at_val, kind, payload_bytes))
+        if not decode:
+            return result.hexdigest(), None
+        source: dict[str, list] = {'raw': [], 'items': [], 'segments': []}
+        for group in ('raw', 'items'):
+            for ident, at_val, kind, payload_bytes in sorted(collected[group]):
+                data = json_loads(payload_bytes)
                 if group == 'raw':
-                    source[group].append((at, kind, data))
+                    source[group].append((at_val, kind, data))
                 else:
                     data['_record_id'] = ident
                     if kind == 'gift' and isinstance(data.get('gift'), dict):
                         data['text'] = gift_text(data['gift'], data.get('text', ''))
-                    source[group].append((kind, at, data))
-        return source
+                    source[group].append((kind, at_val, data))
+        return result.hexdigest(), source
 
 
 def _file_digest(path):
@@ -679,13 +715,17 @@ def _process_single_session(
             if assignments is None:
                 return {'status': 'skipped_warehouse_window_mismatch'}
             inputs = _SummaryInput(db, config, cutoff, bool(linked_maps))
-            basis = {
-                'files': files, 'source': inputs.fingerprint(), 'cutoff': cutoff,
-                'linked': bool(linked_maps), 'blind': hashlib.sha256(encoded(sorted(assignments.items()))).hexdigest(),
-            } if freshness else None
-            if freshness and freshness.matches(workspace, basis, maps):
-                return {'status': 'fresh'}
-            source = inputs.source()
+            fingerprint = None
+            if freshness:
+                # warm 路径只做字节哈希扫描，不解码；失效后才付出解码代价。
+                fingerprint, _ = inputs.fingerprint_and_source(decode=False)
+                basis = {
+                    'files': files, 'source': fingerprint, 'cutoff': cutoff,
+                    'linked': bool(linked_maps), 'blind': hashlib.sha256(encoded(sorted(assignments.items()))).hexdigest(),
+                }
+                if freshness.matches(workspace, basis, maps):
+                    return {'status': 'fresh'}
+            _, source = inputs.fingerprint_and_source()
 
         tracked, accesses = trace(maps) if freshness else (maps, None)
         if linked_maps and any(item.get('identity_status') == 'unresolved' for _, _, item in source['items']):
@@ -695,6 +735,12 @@ def _process_single_session(
             source, _ = overlay_session_danmaku_identities(source, names, crc)
         source = scope_source(source, config['start_utc'], cutoff)
         resolved, counters = overlay_session_gift_identities(source, *tracked[:3], assignments)
+        # 人工归属与发布分支同源：无效文件按自动归属继续，并计入回退。
+        override_fallback = False
+        try:
+            resolved = apply_gift_identity_overrides(resolved, config, cutoff)
+        except (OSError, KeyError, TypeError, ValueError):
+            override_fallback = True
         old_snap_bytes = snap_path.read_bytes()
         locked_snapshot = json.loads(old_snap_bytes)
         locked_gift_summary, locked_activity_summary = _recompute_summaries(locked_snapshot, resolved, cutoff)
@@ -724,6 +770,8 @@ def _process_single_session(
             'gift_summary_rows_after': len(locked_gift_summary),
             **counters,
         }
+        if override_fallback:
+            change_detail['override_fallback'] = True
         if not execute:
             return {'status': 'would_update', 'recomputed': True, **change_detail}
         old_html_bytes = html_path.read_bytes()
@@ -802,9 +850,12 @@ def backfill_local_pages(
     checkpoint: Path | None = None,
     budget_seconds: float | None = None,
     summary_only: bool = False,
+    workers: int = 1,
 ) -> dict[str, Any]:
     """默认只读；执行时只为已验证产物保存收据，轮转断点不等于完成标记。"""
     started = time.monotonic()
+    if not isinstance(workers, int) or workers < 1:
+        raise ValueError('--workers 须为正整数')
     if budget_seconds is not None and (not math.isfinite(budget_seconds) or budget_seconds <= 0):
         raise ValueError('--budget-seconds 须为有限正数')
     if checkpoint is not None and (not execute or budget_seconds is None):
@@ -839,7 +890,8 @@ def backfill_local_pages(
             _state_lock(stack, freshness_dir / '.lock')
         freshness = Freshness(freshness_dir, warehouse_path) if freshness_dir is not None else None
         run = _ReadRun(stack, warehouse_path)
-        return _backfill_pages(run, roots, started, execute, freshness, checkpoint, budget_seconds, summary_only)
+        return _backfill_pages(run, roots, started, execute, freshness, checkpoint, budget_seconds, summary_only,
+                               workers=workers)
 
 
 def _state_lock(stack, path):
@@ -848,25 +900,102 @@ def _state_lock(stack, path):
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
-def _backfill_pages(run, roots, started, execute, freshness, checkpoint, budget_seconds, summary_only):
+def _session_mode(entry):
+    """统一遍历的路由：local_only 走本地回填，已发布走远程回填，其余不计入候选。"""
+    try:
+        cfg = json.loads((entry / 'config.json').read_text())
+    except (OSError, ValueError):
+        return None
+    if cfg.get('local_only') is True:
+        return ('local', None)
+    if cfg.get('local_only') is False and cfg.get('remote') and cfg.get('url'):
+        return ('remote', (cfg['remote'], cfg['url']))
+    return None
+
+
+_POOL: dict[str, Any] = {}
+
+
+def _pool_init(warehouse, freshness_dir):
+    import json as _json
+
+    _POOL['warehouse'] = Path(warehouse)
+    _POOL['freshness_dir'] = Path(freshness_dir) if freshness_dir else None
+    _POOL['json'] = _json
+
+
+def _run_session_task(task):
+    """并行 worker 入口：每任务独立构建读取器与收据环境；异常原样上抛以终止整轮。"""
+    mode, entry_str, raw_target, execute = task
+    entry = Path(entry_str)
+    started = time.monotonic()
+    with ExitStack() as stack:
+        run = _ReadRun(stack, _POOL['warehouse'])
+        freshness = Freshness(_POOL['freshness_dir'], _POOL['warehouse']) if _POOL['freshness_dir'] else None
+        if mode == 'local':
+            outcome = _process_single_session(entry, run, execute=execute, freshness=freshness)
+        else:
+            from .warehouse_remote_backfill import _session as remote_session
+
+            def dictionary():
+                names, md5, faces = local_backfill_dictionary(_POOL['warehouse'])
+                return names, md5, faces, local_backfill_crc(_POOL['warehouse'])
+
+            try:
+                status = remote_session(entry, _POOL['warehouse'], dictionary, execute, raw_target)
+                outcome = {'status': status}
+            except Exception as exc:  # noqa: BLE001
+                outcome = {'status': 'remote_failed', 'error': f'{type(exc).__name__}: {exc}'}
+    outcome = dict(outcome)
+    outcome['seconds'] = round(time.monotonic() - started, 3)
+    return outcome
+
+
+def local_backfill_dictionary(warehouse):
+    return _load_identity_dictionary(Path(warehouse))
+
+
+def local_backfill_crc(warehouse):
+    return _load_crc_index(Path(warehouse))
+
+
+def _backfill_pages(run, roots, started, execute, freshness, checkpoint, budget_seconds, summary_only,
+                    workers=1):
 
     counts = {
         'updated': 0,
         'would_update': 0,
         'unchanged': 0,
         'fresh': 0,
+        'published': 0,
+        'would_publish': 0,
+        'pending_publication': 0,
+        'remote_failed': 0,
+        'failed': 0,
         'skipped_not_completed': 0,
         'skipped_not_local_only': 0,
+        'skipped_not_remote': 0,
         'skipped_missing_files': 0,
         'skipped_locked': 0,
         'skipped_unverified': 0,
         'skipped_warehouse_window_mismatch': 0,
+        'skipped_shared_destination': 0,
+        'skipped_target_changed': 0,
+        'skipped_workspace_mismatch': 0,
+        'skipped_accounting_mismatch': 0,
+        'skipped_incompatible_html': 0,
+        'skipped_legacy_pending': 0,
+        'skipped_state_changed': 0,
+        'skipped_override_changed': 0,
+        'skipped_local_entry_error': 0,
     }
     changed_sessions: list[dict[str, Any]] = []
     entries = [entry for root in roots for entry in sorted(root.iterdir())
                if not entry.is_symlink() and entry.is_dir()]
     entries_by_key = {digest(str(entry)): entry for entry in entries}
     scope = digest([str(run.warehouse_path), [str(root) for root in roots]])
+    receipted_keys: set[str] = set(entries_by_key) if freshness is None else {
+        key for key, entry in entries_by_key.items() if freshness.receipt_path(entry).is_file()}
     if checkpoint is not None:
         saved = Freshness._read(checkpoint)
         if (isinstance(saved, dict) and saved.get('scope') == scope and saved.get('version') == 2
@@ -876,24 +1005,108 @@ def _backfill_pages(run, roots, started, execute, freshness, checkpoint, budget_
         else:
             keys = sorted(entries_by_key)
             start = 0
-        entries = [entries_by_key[key] for key in keys[start:] + keys[:start]]
+        rotation = [entries_by_key[key] for key in keys[start:] + keys[:start]]
+    else:
+        rotation = [entries_by_key[key] for key in sorted(entries_by_key)]
+    # 未处理优先：没有收据的场次排最前，本轮新场次不等轮转；其余按既有轮转顺序。
+    work = ([e for e in rotation if digest(str(e)) not in receipted_keys]
+            + [e for e in rotation if digest(str(e)) in receipted_keys])
 
-    processed = recomputed = 0
+    processed = recomputed = failed = 0
     max_session_seconds = 0.0
-    for entry in entries:
-        session_started = time.monotonic()
-        if budget_seconds is not None and session_started - started >= budget_seconds:
-            break
-        outcome = _process_single_session(entry, run, execute=execute, freshness=freshness)
-        st = outcome['status']
+
+    def absorb(outcome, entry, *, local):
+        nonlocal processed, recomputed, failed, max_session_seconds
+        st = outcome.get('status', 'failed')
         counts[st] = counts.get(st, 0) + 1
+        failed += int(st == 'failed')
         recomputed += int(outcome.get('recomputed', False))
-        if not summary_only and st in ('updated', 'would_update'):
-            changed_sessions.append(outcome)
+        if not summary_only and st in ('updated', 'would_update', 'published', 'would_publish'):
+            if local:
+                changed_sessions.append(outcome)
+            else:
+                changed_sessions.append({'session': entry.name, **{
+                    k: v for k, v in outcome.items() if k not in ('files', 'before', 'target')}})
         processed += 1
-        if checkpoint is not None:
-            write_private_json(checkpoint, {'version': 2, 'scope': scope, 'last': digest(str(entry))})
-        max_session_seconds = max(max_session_seconds, time.monotonic() - session_started)
+        seconds = outcome.get('seconds')
+        if seconds is not None:
+            max_session_seconds = max(max_session_seconds, seconds)
+
+    def run_one(entry, mode):
+        # 本地异常直接上抛（与旧语义一致）：写回失败自动回滚等完整性信号不能被当作普通计数吞掉。
+        # 远程发布按场次容错：单个 SSH/目标异常只计入 remote_failed，不终止整轮。
+        session_started = time.monotonic()
+        if mode[0] == 'local':
+            outcome = dict(_process_single_session(entry, run, execute=execute, freshness=freshness))
+        else:
+            from .warehouse_remote_backfill import _session as remote_session
+
+            def dictionary():
+                names, md5, faces = local_backfill_dictionary(run.warehouse_path)
+                return names, md5, faces, local_backfill_crc(run.warehouse_path)
+
+            try:
+                status = remote_session(entry, run.warehouse_path, dictionary, execute, mode[1])
+                outcome = {'status': status}
+            except Exception as exc:  # noqa: BLE001
+                outcome = {'status': 'remote_failed', 'error': f'{type(exc).__name__}: {exc}'}
+        outcome['seconds'] = round(time.monotonic() - session_started, 3)
+        return outcome
+
+    if workers <= 1:
+        for entry in work:
+            if budget_seconds is not None and time.monotonic() - started >= budget_seconds:
+                break
+            mode = _session_mode(entry)
+            if mode is None:
+                counts['skipped_local_entry_error'] += 1
+                continue
+            outcome = run_one(entry, mode)
+            absorb(outcome, entry, local=mode[0] == 'local')
+            if checkpoint is not None and digest(str(entry)) in receipted_keys:
+                write_private_json(checkpoint, {'version': 2, 'scope': scope, 'last': digest(str(entry))})
+    else:
+        from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+
+        if freshness is not None:
+            freshness.ensure_key()
+        cursor = 0
+        with ProcessPoolExecutor(max_workers=workers, initializer=_pool_init,
+                                 initargs=(str(run.warehouse_path),
+                                           str(freshness.directory) if freshness is not None else None)) as pool:
+            futures = {}
+            while cursor < len(work) or futures:
+                now = time.monotonic()
+                budget_open = budget_seconds is None or now - started < budget_seconds
+                while (cursor < len(work) and budget_open
+                       and len(futures) < workers * 2):
+                    entry = work[cursor]
+                    mode = _session_mode(entry)
+                    if mode is None:
+                        counts['skipped_local_entry_error'] += 1
+                        cursor += 1
+                        continue
+                    future = pool.submit(_run_session_task, (mode[0], str(entry), mode[1], execute))
+                    futures[future] = (entry, mode[0])
+                    cursor += 1
+                if not futures:
+                    break
+                done, _ = wait(list(futures), timeout=1.0, return_when=FIRST_COMPLETED)
+                for future in done:
+                    entry, is_local = futures.pop(future)
+                    absorb(future.result(), entry, local=is_local == 'local')
+                    if checkpoint is not None and is_local == 'local' and digest(str(entry)) in receipted_keys:
+                        write_private_json(checkpoint, {'version': 2, 'scope': scope, 'last': digest(str(entry))})
+                if not budget_open:
+                    # 预算用尽：不再提交新任务；在途任务自然收尾。
+                    while futures:
+                        done, _ = wait(list(futures), return_when=FIRST_COMPLETED)
+                        for future in done:
+                            entry, is_local = futures.pop(future)
+                            absorb(future.result(), entry, local=is_local == 'local')
+                            if checkpoint is not None and is_local == 'local' and digest(str(entry)) in receipted_keys:
+                                write_private_json(checkpoint, {'version': 2, 'scope': scope, 'last': digest(str(entry))})
+                    break
 
     return {
         'mode': 'execute' if execute else 'dry_run',

@@ -1078,3 +1078,11 @@
 - 已发布场次的身份回填只产出一份送礼汇总：数仓解出的账号显示最新非打码昵称，包括只在其他场次露出过的昵称；未解出的事件保持采集原样，汇总里沿用原有的打码昵称或合计行。公开 HTML、公开 JSON 和本地网关渲染同一份内容。上一节的私网替换路径及两项配置随之取消。
 - 人工归属进入同一份汇总；文件无效时记录警告并按自动归属继续。旧规则生成的待发布候选不续跑。
 - 打码昵称来自未登录的采集连接：采集端拿不到 UID 和完整昵称，观众并没有选择匿名，因此不再对公开页单独收紧。`docs/prd.md`、`docs/formulation.md` 与数仓、数据口径两份 skill 中把打码写成观众匿名行为的措辞已同步改正。
+# 数仓回填统一遍历与并行化（2026-12-08）
+
+- `warehouse backfill-pages` 一次遍历同时路由两类场次：`local_only=true` 走本地看板回填，已发布场次（`local_only=false` 且配置 remote/url）走远程发布分支；配置缺失或损坏计入 `skipped_local_entry_error`。远程分支沿用同一条解析管线：礼物叠加之后追加匿名弹幕 CRC32 实名叠加（不影响礼物汇总，仅保持口径一致），并补齐 `_load_crc_index`。
+- 未处理优先：有 freshness 收据的场次排进轮转，无收据的场次排最前，新场次不再等待轮转位置。freshness 关闭时保持纯轮转语义。
+- 新增 `--workers N`（默认 1）：多进程并行处理场次。父进程先写好 freshness `key.json`（`ensure_key`）再派生 worker；断点只对已有收据的场次推进。远程发布的异常按场次容错计入 `remote_failed`，本地写回回滚的 `ValueError` 仍整轮上抛。
+- `_SummaryInput` 重构为单遍扫描 `fingerprint_and_source(decode=)`：warm 路径 `decode=False` 只做字节哈希不解码，freshness 未失效时不再付出 json 解析代价；失效或冷路径同遍完成哈希与解码。指纹字节流与旧实现完全一致（SQL 顺序 raw→items）。
+- 解码改用 orjson（`json_loads`，解析失败或未安装时退回标准库）；所有身份/指纹编码仍用标准库 `json.dumps` 保证字节稳定。依赖加入 pyproject。
+- 测试：五硬边界测试改为统一遍历语义（远程场次拦截 `_apply` 与候选校验，dry-run 计 `would_publish`、execute 计 `published`）；freshness 测试改为断言 warm 路径零解码（patch `json_loads`）；新增并行 worker 回归（updated/fresh 一致、key.json 先建）。全量 pytest 1695 通过，ruff 通过。

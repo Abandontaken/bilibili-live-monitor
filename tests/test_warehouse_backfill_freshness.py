@@ -66,7 +66,8 @@ def test_repeatable_dry_run_and_exact_invalidation(archive, monkeypatch):
         pytest.fail('fresh page decoded its source or recomputed its summaries')
 
     with monkeypatch.context() as m:
-        m.setattr(bf._SummaryInput, 'source', no_recompute)
+        # warm 路径只做字节哈希指纹；任何 json 解码或汇总重算都算失效。
+        m.setattr(bf, 'json_loads', no_recompute)
         m.setattr(bf, '_recompute_summaries', no_recompute)
         for _ in range(2):
             warm = run()
@@ -154,13 +155,22 @@ def test_linked_legacy_crc_matches_full_source_and_invalidates(archive):
     with sqlite3.connect(warehouse) as db:
         names, md5, faces, _ = bf._read_identity_dictionary(db)
     with open_readonly_sqlite(source) as db:
-        projected = bf._SummaryInput(db, config, cutoff, True).source()
+        projected = bf._SummaryInput(db, config, cutoff, True).fingerprint_and_source()[1]
     projected, _ = bf.overlay_session_identities_from_warehouse(projected, warehouse)
     projected = bf.scope_source(projected, config['start_utc'], cutoff)
     snapshot = json.loads((page / 'public/snapshot.json').read_text())
     expected, _ = bf.overlay_session_gift_identities(full, names, md5, faces)
     actual, _ = bf.overlay_session_gift_identities(projected, names, md5, faces)
     assert bf._recompute_summaries(snapshot, expected, cutoff) == bf._recompute_summaries(snapshot, actual, cutoff)
+
+
+def test_parallel_workers_match_serial_and_precreate_key(archive):
+    source, warehouse, page, cache, run = archive
+    assert run(execute=True, workers=2)['counts']['updated'] == 1
+    # 父进程必须在派生 worker 前写好 key.json，避免并发竞争。
+    assert (cache / 'key.json').is_file()
+    assert run(workers=2)['counts']['fresh'] == 1
+    assert run()['counts']['fresh'] == 1
 
 
 def test_blind_box_assignment_add_change_and_remove(tmp_path):

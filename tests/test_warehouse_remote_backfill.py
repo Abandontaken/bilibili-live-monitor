@@ -54,7 +54,7 @@ def _published_session(tmp_path, monkeypatch, source, resolved):
     monkeypatch.setattr(backfill, '_apply', capture)
 
     def run(execute=True):
-        return backfill._session(tmp_path, tmp_path / 'warehouse.db', lambda: ({}, {}, {}), execute,
+        return backfill._session(tmp_path, tmp_path / 'warehouse.db', lambda: ({}, {}, {}, {}), execute,
                                  (cfg['remote'], cfg['url']), fallbacks)
 
     return run, publications, fallbacks

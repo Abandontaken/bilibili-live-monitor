@@ -11,6 +11,7 @@ def test_bounded_backfill_resumes_after_budget_and_interruption(tmp_path, monkey
     entries = [root / key for key in ('a', 'b', 'c')]
     for entry in entries:
         entry.mkdir(parents=True)
+        (entry / 'config.json').write_text('{"local_only": true}')
     ordered = sorted(entries, key=lambda entry: backfill.digest(str(entry)))
     warehouse = tmp_path / 'warehouse.db'
     cursor = tmp_path / 'cursor.json'
