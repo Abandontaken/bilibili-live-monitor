@@ -70,17 +70,21 @@ def supervise_talk(config, state, session, root, now):
         return supervise(config, state, session, root, now)
 
 
-def supervise(config, state, session, root, now, *, key='coordinator_watch', actionable=None, self_wake=False):
+def supervise(config, state, session, root, now, *, key='coordinator_watch', actionable=None, self_wake=False,
+              legacy_auto=None):
     """锁由runner/watch持有。先落发送意图；结果不明只对账，绝不盲目重投。"""
     from .session_budget import check_budget
     if not session:
         return
     root = Path(root)
     watch = state.setdefault(key, {'last_wake_at': now, 'attempts': 0})
-    journal = root / 'supervision.json'
+    journal = root / ('self_supervision.json' if legacy_auto is not None else 'supervision.json')
     if journal.exists():
         watch = json.loads(journal.read_text())
         state[key] = watch
+    if legacy_auto is not None:
+        watch['attempts'] = legacy_auto['attempts']
+        watch['last_wake_at'] = max(watch['last_wake_at'], legacy_auto['last_wake_at'])
     if watch.get('pending_marker'):
         if not ai_control(config, 'submitted', session=session, marker=watch['pending_marker']):
             watch['delivery'] = 'unknown'
@@ -174,7 +178,7 @@ def supervise(config, state, session, root, now, *, key='coordinator_watch', act
     if by_action and (uses_cli or native):
         review_line += ('\n本次仅处理以下到期待办（末段 token 用于区分尝试，分片序号补零）：'
                         + ', '.join(eligible) + '。不派发或重试清单以外的分片，不重试回执不明的派发。')
-    prompt = root / 'resume_prompt.md'
+    prompt = root / ('self_resume_prompt.md' if legacy_auto is not None else 'resume_prompt.md')
     wake_help = ''
     if root.name == 'talk_finalize' and config.get('final_subagent') == AGY_BACKEND:
         from .talk_wake import instructions
@@ -198,7 +202,8 @@ def supervise(config, state, session, root, now, *, key='coordinator_watch', act
         watch.update(delivery='unknown', error=type(error).__name__)
         atomic_json(journal, watch)
         return
-    (root / 'resume_handoff.log').write_text(result.stdout + result.stderr)
+    (root / ('self_resume_handoff.log' if legacy_auto is not None else 'resume_handoff.log')).write_text(
+        result.stdout + result.stderr)
     # ACK只代表交接，下一轮读取同会话marker核验送达。
     watch['delivery'] = 'handoff_accepted' if result.returncode == 0 else 'unknown'
     atomic_json(journal, watch)

@@ -57,3 +57,21 @@ def test_schedule_reuses_pending_launcher_job(tmp_path, monkeypatch):
     assert talk_wake.run(config, 'schedule', 'plan', 'session', now=1000)['state'] == 'scheduled'
     assert talk_wake.run(config, 'schedule', 'plan', 'session', now=1001)['state'] == 'already_scheduled'
     assert sum(body is not None for body in calls) == 1
+
+
+def test_legacy_wake_keeps_delivery_separate_from_old_runner(tmp_path, monkeypatch):
+    root, config = setup(tmp_path)
+    config['_talk_wake_legacy'] = True
+    journal = root / 'supervision.json'
+    original = json.dumps({'attempts': 3, 'last_wake_at': 500})
+    journal.write_text(original)
+    monkeypatch.setattr(finalize_lifecycle, 'ai_control',
+                        lambda *a, **kw: False if a[1] == 'submitted' else {'type': 'idle'})
+    sends = []
+    monkeypatch.setattr(finalize_lifecycle.subprocess, 'run',
+                        lambda cmd, **kw: sends.append(cmd) or SimpleNamespace(returncode=0, stdout='', stderr=''))
+    assert talk_wake.run(config, 'wake', 'plan', 'session', now=1000)['state'] == 'handoff_accepted'
+    assert journal.read_text() == original
+    journal.write_text(json.dumps({'attempts': 3, 'last_wake_at': 500, 'delivery': 'wake_limit_reached'}))
+    assert talk_wake.run(config, 'wake', 'plan', 'session', now=1400)['state'] == 'delivery_pending_reconciliation'
+    assert len(sends) == 1

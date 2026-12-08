@@ -28,7 +28,8 @@ def instructions(config, plan_id, session, *, final_auto=False):
     return (f'{handoff} 当前会话 {session}；协调模型 {config.get("final_model") or config["model"]}。'
             '如已有可做的工作先处理；若仍需等分片退出，结束本轮前调用以下命令给自己预约一次五分钟后的回访：\n'
             f'{command}\n'
-            '这是唯一允许的自约入口；程序会去重并在完成时跳过。若无可恢复工作或已入库，不预约。\n')
+            '这是唯一允许的自约入口；本条对原 prompt 禁止定时任务仅作这一项例外。'
+            '程序会去重并在完成时跳过。若无可恢复工作或已入库，不预约。\n')
 
 
 def _schedule(config, root, plan_id, session):
@@ -72,16 +73,23 @@ def run(config, action, plan_id, session, *, now=None):
             return {'state': 'budget_paused'}
         if paused('sessions'):
             return {'state': 'maintenance_paused'}
+        legacy_auto = None
         journal = root / 'supervision.json'
         prior = json.loads(journal.read_text()) if journal.exists() else {}
-        if config.get('_talk_wake_legacy') and prior.get('attempts', 0) < MAX_WAKES:
-            return {'state': 'legacy_background_still_active'}
+        if config.get('_talk_wake_legacy'):
+            if prior.get('attempts', 0) < MAX_WAKES:
+                return {'state': 'legacy_background_still_active'}
+            if prior.get('pending_marker'):
+                return {'state': 'legacy_delivery_pending_reconciliation'}
+            legacy_auto = prior
+            journal = root / 'self_supervision.json'
+            prior = json.loads(journal.read_text()) if journal.exists() else {}
         if action == 'schedule':
             return _schedule(config, root, plan_id, session)
         # Retry a busy session in five minutes, sharing the automatic path's send journal.
         # When no send has ever been attempted, the scheduled delay already supplied the wait.
         state.setdefault('coordinator_watch', {'last_wake_at': now - WAKE_INTERVAL, 'attempts': 0})
-        supervise(config, state, session, root, now, self_wake=True)
+        supervise(config, state, session, root, now, self_wake=True, legacy_auto=legacy_auto)
         watch = state['coordinator_watch']
         if watch.get('self_attempts', 0) > prior.get('self_attempts', 0):
             return {'state': watch['delivery']}
