@@ -135,22 +135,31 @@ def launch(config, kind, shard_id, resume_session=None, *, feedback=None, retryi
             shard_lock = cleanup.enter_context((runs / f'{shard_id}.lock').open('a'))
             fcntl.flock(shard_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if retrying:
-            resume_session, revision = archive_retry(runs, shard_id, backend)
+            resume_session, revision, archive = archive_retry(runs, shard_id, backend)
         elif feedback is not None:
             if kind != 'talk_finalize' or backend != AGY_BACKEND:
                 raise ValueError('退修仅支持 Antigravity 杂谈终审')
-            revision = archive_revision(runs, plan, shard, shard_id, feedback)
+            revision, archive = archive_revision(runs, plan, shard, shard_id, feedback)
         state = {'state': 'submitting', 'token': token, 'shard': shard_id, 'backend': backend,
                   'plan_id': plan['id'], 'model': backend_label(backend)[1], 'created_at': time.time()}
         if revision is not None:
             state['revision'] = revision
         if resume_session:
             state['resume_session'] = resume_session
-        atomic_json(receipt, state)
         if retrying or feedback is not None:
-            for source in runs.glob(f'{shard_id}.*'):
-                if source != receipt and source.suffix != '.lock':
-                    source.unlink()
+            removed = []
+            try:
+                for source in runs.glob(f'{shard_id}.*'):
+                    if source != receipt and source.suffix != '.lock':
+                        source.unlink()
+                        removed.append(source)
+                atomic_json(receipt, state)
+            except OSError:
+                for source in removed:
+                    shutil.copyfile(archive / source.name, source)
+                raise  # No Launcher request was sent; the old token is still current.
+        else:
+            atomic_json(receipt, state)
         cleanup.close()  # Launcher worker may take the shard lock immediately.
         command = [sys.executable, '-m', 'bilibili_live_monitor.cursor_finalize', 'worker',
                    '--config', config['_config_path'], '--kind', kind, '--shard', shard_id, '--token', token]
@@ -299,7 +308,7 @@ def archive_revision(runs, plan, shard, shard_id, feedback):
         raise ValueError('已达两轮内容退修上限')
     archive = runs / 'revisions' / shard_id / token
     archive_attempt(runs, shard_id, archive)
-    return {'parent_token': token, 'round': count, 'feedback': feedback}
+    return {'parent_token': token, 'round': count, 'feedback': feedback}, archive
 
 
 def archive_attempt(runs, shard_id, archive):
@@ -620,7 +629,7 @@ def archive_retry(runs, shard_id, backend):
                 continue
             if isinstance(event, dict) and event.get('type') == 'system' and event.get('session_id'):
                 session_ids.append(event['session_id'])
-    return (session_ids[-1] if session_ids else state.get('resume_session'), state.get('revision'))
+    return session_ids[-1] if session_ids else state.get('resume_session'), state.get('revision'), archive
 
 
 def validate_candidate(root, plan, shard, kind, payload):

@@ -197,6 +197,19 @@ def test_revision_transport_failure_keeps_original_and_retries_with_feedback(set
 
     monkeypatch.setattr(cli, 'post', refuse)
     feedback = [{'seq': 1, 'reason': '停顿证据存疑'}]
+    unlink = Path.unlink
+
+    def cannot_unlink_launch(path, *args, **kwargs):
+        if path == runs / '000.launch.json':
+            raise PermissionError('synthetic cleanup failure')
+        return unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as cleanup:
+        cleanup.setattr(Path, 'unlink', cannot_unlink_launch)
+        with pytest.raises(PermissionError, match='synthetic cleanup failure'):
+            cli.launch(config, 'talk_finalize', '000', feedback=feedback)
+    assert json.loads((runs / '000.json').read_text()) == state
+    assert json.loads((runs / '000.result.json').read_text()) == candidate
     with pytest.raises(ConnectionRefusedError):
         cli.launch(config, 'talk_finalize', '000', feedback=feedback)
     archive = runs / 'revisions/000' / token
