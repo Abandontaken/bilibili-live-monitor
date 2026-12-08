@@ -889,13 +889,23 @@ def test_backfill_pages_five_hard_boundaries_and_rollback(tmp_path: Path, monkey
 
     sync_warehouse(wh_path, sources=[('anon', db_path)], session_roots=[sessions_dir])
 
+    # 统一遍历后 02_remote_session 走远程分支：拦截发布与候选校验，避免真实 SSH。
+    publications = []
+    monkeypatch.setattr(
+        'bilibili_live_monitor.warehouse_remote_backfill._apply',
+        lambda _cfg, _wf, pending, tx: (publications.append(tx['files']), pending.unlink()))
+    monkeypatch.setattr(
+        'bilibili_live_monitor.warehouse_remote_backfill.verify_snapshot',
+        lambda *args, **kw: {'valid': True})
+
     # 硬边界验证：默认 --dry-run 不写任何文件，连 .lock 都不创建
     dry = backfill_local_pages(wh_path, [sessions_dir], execute=False)
     assert dry['mode'] == 'dry_run'
     assert dry['counts']['would_update'] == 1
     assert dry['counts']['unchanged'] == 1
-    assert dry['counts']['skipped_not_local_only'] == 1
+    assert dry['counts']['would_publish'] == 1
     assert dry['counts']['skipped_not_completed'] == 1
+    assert publications == []
     assert not (ws_target / 'workflow.lock').exists()
     assert (ws_target / 'public/snapshot.json').stat().st_mtime_ns == target_snap_mtime_before
 
@@ -908,23 +918,22 @@ def test_backfill_pages_five_hard_boundaries_and_rollback(tmp_path: Path, monkey
     # 硬边界验证：校验失败自动回滚保护
     old_target_snap_bytes = (ws_target / 'public/snapshot.json').read_bytes()
     old_target_html_bytes = (ws_target / 'public/index.html').read_bytes()
-    monkeypatch.setattr(
-        'bilibili_live_monitor.warehouse_backfill.verify_snapshot',
-        lambda cfg: {'valid': False, 'errors': ['synthetic_failure']},
-    )
-    with pytest.raises(ValueError, match='已自动回滚'):
-        backfill_local_pages(wh_path, [sessions_dir], execute=True)
+    with monkeypatch.context() as m:
+        m.setattr(
+            'bilibili_live_monitor.warehouse_backfill.verify_snapshot',
+            lambda cfg: {'valid': False, 'errors': ['synthetic_failure']})
+        with pytest.raises(ValueError, match='已自动回滚'):
+            backfill_local_pages(wh_path, [sessions_dir], execute=True)
     assert (ws_target / 'public/snapshot.json').read_bytes() == old_target_snap_bytes
     assert (ws_target / 'public/index.html').read_bytes() == old_target_html_bytes
     assert not (ws_target / 'identity_backfill_history.jsonl').exists()
-    monkeypatch.undo()
 
     # 正式 --execute 执行回填
     exe = backfill_local_pages(wh_path, [sessions_dir], execute=True)
     assert exe['mode'] == 'execute'
     assert exe['counts']['updated'] == 1
     assert exe['counts']['unchanged'] == 1
-    assert exe['counts']['skipped_not_local_only'] == 1
+    assert exe['counts']['published'] == 1
     assert exe['counts']['skipped_not_completed'] == 1
 
     # 验证未触碰 skipped 与 unchanged 场次

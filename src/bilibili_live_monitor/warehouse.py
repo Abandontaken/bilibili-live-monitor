@@ -2196,6 +2196,7 @@ def configure_parser(commands) -> argparse.ArgumentParser:
     backfill.add_argument('--freshness-dir', type=Path, help='私有收据目录（0700）；预演只读，执行前须创建')
     backfill.add_argument('--checkpoint', type=Path, help='持久化轮转断点，须配合 --execute 与 --budget-seconds')
     backfill.add_argument('--budget-seconds', type=float, help='页面回填软预算；达到后不开始下一场')
+    backfill.add_argument('--workers', type=int, default=1, help='并行处理场次的进程数（默认 1 为串行）')
     backfill.add_argument('--summary-only', action='store_true', help='仅输出统计，不输出场次、路径或错误内容')
 
     remote = sub.add_parser('backfill-remote-pages', help='校验并回填已发布场次的送礼身份')
@@ -2228,6 +2229,7 @@ def main(args) -> int:
                 checkpoint=args.checkpoint,
                 budget_seconds=args.budget_seconds,
                 summary_only=args.summary_only,
+                workers=args.workers,
             )
         elif args.warehouse_command == 'backfill-remote-pages':
             from .warehouse_remote_backfill import backfill_remote_pages

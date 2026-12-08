@@ -30,6 +30,7 @@ from .warehouse_backfill import (
     _load_blind_box_assignments,
     _recompute_summaries,
     assert_distinct_warehouse_path,
+    overlay_session_danmaku_identities,
     overlay_session_gift_identities,
 )
 from .warehouse_protocol import clean_uname, is_masked_name, pos_int
@@ -296,7 +297,10 @@ def _session(workspace, warehouse, dictionary, execute, target, fallbacks=None):
         if assignments is None:
             return 'skipped_warehouse_window_mismatch'
         snapshot = json.loads((public / 'snapshot.json').read_text())
-        resolved, _ = overlay_session_gift_identities(source, *dictionary(), assignments)
+        names, md5, faces, crc_index = dictionary()
+        resolved, _ = overlay_session_gift_identities(source, names, md5, faces, assignments)
+        # 与本地分支同一条解析管线：gift 之后叠加匿名弹幕实名（结果不影响礼物汇总，保持口径一致）。
+        resolved, _ = overlay_session_danmaku_identities(resolved, names, crc_index)
         previous = snapshot['gift_summary']
         # 公开页与私网页渲染同一份合并结果：昵称取自数仓，不再按场次筛名字。
         override_hash = _override_fingerprint(workspace)
@@ -351,14 +355,16 @@ def backfill_remote_pages(warehouse, roots, *, execute=False):
     failures = []
     fallbacks = []
     dictionary = None
+    crc_index = None
     entries = []
     targets = Counter()
 
     def load_dictionary():
-        nonlocal dictionary
+        nonlocal dictionary, crc_index
         if dictionary is None:
             dictionary = local_backfill._load_identity_dictionary(warehouse)
-        return dictionary
+            crc_index = local_backfill._load_crc_index(warehouse)
+        return (*dictionary, crc_index)
 
     for root in sorted({root.resolve() for root in roots}):
         for entry in sorted(root.iterdir()):
