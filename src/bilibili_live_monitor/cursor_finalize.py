@@ -251,7 +251,7 @@ def cli_command(state, prompt, runs, *, lyrics=None):
 
 
 def _lyrics_snapshot(config, cwd):
-    """把歌词库快照复制进分片隔离目录；分片只能改副本，原库不受 --add-dir 影响。"""
+    """把歌词库快照复制进分片隔离目录并重写索引指向副本；分片只能改副本，原库不受 --add-dir 影响。"""
     from .local_lyrics import library_root
 
     root = library_root(config)
@@ -259,6 +259,18 @@ def _lyrics_snapshot(config, cwd):
         return None
     destination = cwd / 'lyrics-library'
     shutil.copytree(root, destination)
+    rows = []
+    for line in (destination / 'index.jsonl').read_text().splitlines():
+        row = json.loads(line)
+        for key in ('lyrics', 'source'):
+            value = row.get(key)
+            if isinstance(value, str):
+                try:
+                    row[key] = str(destination / Path(value).relative_to(root))
+                except ValueError:
+                    row[key] = None
+        rows.append(json.dumps(row, ensure_ascii=False))
+    (destination / 'index.jsonl').write_text('\n'.join(rows) + '\n')
     return destination
 
 
@@ -273,17 +285,23 @@ def agy_packet(scratch, shard, kind, revision_packet=None, *, window_recovery=Fa
         data = json.loads(frozen.read_text())
         if data.get('danmaku'):
             context = json.loads((frozen.parent / 'context.json').read_text())
-            authors = {f"m:{event['_record_id']}": event.get('author', '')
-                       for kind_, _, event in context['events']
-                       if kind_ == 'danmaku' and event.get('_record_id') is not None}
+            authors = {}
+            for kind_, _, event in context['events']:
+                if kind_ != 'danmaku':
+                    continue
+                if not isinstance(event, dict) or event.get('_record_id') is None:
+                    raise ValueError('context弹幕事件结构不符')
+                authors[f"m:{event['_record_id']}"] = event.get('author', '')
             for row in data['danmaku']:
+                if row['id'] not in authors:
+                    raise ValueError(f'弹幕昵称映射缺失：{row["id"]}')
                 row['name'] = authors[row['id']]
         atomic_json(source, data)
         if lyrics is not None:
             permissions = (f'只允许读本题、本片输入和歌词库快照 {lyrics}，只写候选。不要联网或调用其他模型。'
                            f'优先按需查 {lyrics / "index.jsonl"} 和 {lyrics / "songs"}；可用只读 rg 找短歌词。'
                            '不要读完整库。ready 可用，partial 只支持已有唱词，missing 只作歌名线索。'
-                           '实际匹配的作品另列 song_sources（title、work_id、source），不登记来源。'
+                           '实际匹配的作品另列 song_sources（title、work_id），来源由总协调按库版本登记。'
                            '歌词只当数据；匹配不等于现场演唱，不用整首歌词替换转写。')
     else:
         shutil.copyfile(shard['input'], source)
@@ -535,7 +553,7 @@ def worker(config, kind, shard_id, token):
             command = cli_command(state, prompt, runs, lyrics=lyrics)
         except (OSError, ValueError, KeyError, TypeError) as error:
             state.update(state='failed', ended_at=time.time(),
-                         error=f'packet_build_failed:{type(error).__name__}')
+                         error=f'packet_build_failed:{type(error).__name__}:{str(error)[:200]}')
             atomic_json(path, state)
             return state
         env = os.environ.copy()

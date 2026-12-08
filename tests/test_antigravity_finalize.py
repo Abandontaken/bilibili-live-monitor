@@ -68,21 +68,40 @@ def test_music_packet_missing_mapping_raises(tmp_path):
     (tmp_path / 'context.json').write_text(json.dumps({'events': []}))
     scratch = tmp_path / 'scratch'
     scratch.mkdir()
-    with pytest.raises(KeyError):
+    with pytest.raises(ValueError, match='映射缺失'):
+        cli.agy_packet(scratch, {'input': str(production)}, 'finalize')
+
+
+def test_music_packet_malformed_context_event_raises(tmp_path):
+    production = tmp_path / '000.input.json'
+    production.write_text(json.dumps({
+        'target_seqs': [42], 'windows': [{'seq': 42, 'fingerprint': 'abc'}],
+        'danmaku': [{'id': 'm:1', 'name': 'x', 'text': 'hi', 'at': 'time'}]}))
+    (tmp_path / 'context.json').write_text(json.dumps({'events': [['danmaku', 'time', None]]}))
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    with pytest.raises(ValueError, match='结构不符'):
         cli.agy_packet(scratch, {'input': str(production)}, 'finalize')
 
 
 def test_lyrics_snapshot_copies_into_scratch_and_never_touches_original(tmp_path):
     library = tmp_path / 'library'
     (library / 'songs').mkdir(parents=True)
-    (library / 'index.jsonl').write_text('{"work_id":"a"}\n')
+    (library / 'sources').mkdir()
     (library / 'songs' / 'a.txt').write_text('歌词\n')
+    (library / 'sources' / 'a.json').write_text('{"url":"https://example.com"}\n')
+    (library / 'index.jsonl').write_text(json.dumps(
+        {'work_id': 'a', 'title': '示例', 'artist': '', 'status': 'ready',
+         'lyrics': str(library / 'songs' / 'a.txt'), 'source': str(library / 'sources' / 'a.json')}) + '\n')
     before = (library / 'index.jsonl').read_bytes()
     scratch = tmp_path / 'scratch'
     scratch.mkdir()
     snapshot = cli._lyrics_snapshot({'lyric_library': str(library)}, scratch)
-    assert snapshot is not None and snapshot.parent == scratch
-    assert (snapshot / 'songs' / 'a.txt').read_text() == '歌词\n'
+    row = json.loads((snapshot / 'index.jsonl').read_text().splitlines()[0])
+    assert row['lyrics'] == str(snapshot / 'songs' / 'a.txt')
+    assert row['source'] == str(snapshot / 'sources' / 'a.json')
+    assert json.loads((snapshot / 'sources' / 'a.json').read_text())['url'].startswith('https://')
+    assert str(library) not in row['lyrics'] and str(library) not in row['source']
     (snapshot / 'songs' / 'a.txt').write_text('被分片改写\n')
     assert (library / 'songs' / 'a.txt').read_text() == '歌词\n'
     assert (library / 'index.jsonl').read_bytes() == before
@@ -119,7 +138,7 @@ def test_worker_packet_failure_records_failed_state(tmp_path, monkeypatch):
     loaded = load_config(workspace / 'config.json')
     monkeypatch.setattr('bilibili_live_monitor.deployment.require_running', lambda *a, **k: None)
     state = cli.worker(loaded, 'finalize', '000', 'a' * 32)
-    assert state['state'] == 'failed' and state['error'] == 'packet_build_failed:KeyError'
+    assert state['state'] == 'failed' and state['error'].startswith('packet_build_failed:ValueError')
     assert json.loads((workspace / 'finalize' / 'cursor_workers' / '000.json').read_text())['state'] == 'failed'
 
 

@@ -24,6 +24,13 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def recovery_intent(conversation, original_bytes, candidate, artifacts):
+    """同一分片未完成恢复的证据绑定；换一套证据续跑必须被拒绝。"""
+    return {'conversation_id': conversation, 'original_receipt_sha256': sha(original_bytes),
+            'candidate_sha256': sha(json.dumps(candidate, sort_keys=True, ensure_ascii=False).encode()),
+            'evidence_sha256': {name: sha(data) for name, data in artifacts.items()}}
+
+
 def original_receipt_error(original, shard_id, plan_id):
     """返回人工恢复入口拒绝该原回执的原因；None 表示可继续。"""
     if original.get('state') not in ('failed', 'interrupted') or not original.get('ended_at'):
@@ -121,6 +128,11 @@ def accept_recovery(config, shard_id, plan_id, bundle, model, *, apply=False, pr
         if not apply:
             return {**manifest, 'state': 'validated', 'edits': len(candidate['edits'])}
 
+        intent_path = runs / 'recovery' / shard_id / 'intent.json'
+        intent = recovery_intent(conversation, original_bytes, candidate, artifacts)
+        if intent_path.is_file() and json.loads(intent_path.read_bytes()) != intent:
+            raise ValueError('该分片已有未完成的另一份恢复证据，不能换证据续跑')
+        atomic_json(intent_path, intent)
         audit.mkdir(parents=True, exist_ok=True)
         if not archive.exists():
             os.link(receipt, archive)
@@ -137,6 +149,17 @@ def accept_recovery(config, shard_id, plan_id, bundle, model, *, apply=False, pr
         return accepted
 
 
+def ensure_session_pin(config):
+    """部署标记必须属于本场；环境变量指定的 pin 解析后必须一致。"""
+    marker = Path(config['workspace']) / 'deployment.json'
+    if not marker.is_file():
+        raise ValueError('场次缺少 deployment.json 固定标记')
+    env_pin = os.environ.get('BILI_TASK_PIN')
+    if env_pin and Path(env_pin).resolve() != marker.resolve():
+        raise ValueError('BILI_TASK_PIN 不属于当前场次')
+    return marker
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, required=True)
@@ -150,12 +173,7 @@ def main():
     if not os.environ.get('BILI_RELEASE_ROOT') or not os.environ.get('BILI_TASK_PIN'):
         parser.error('必须使用场次固定的部署与解释器')
     config = load_config(args.config)
-    marker = Path(config['workspace']) / 'deployment.json'
-    if not marker.is_file():
-        raise SystemExit('场次缺少 deployment.json 固定标记')
-    env_pin = os.environ.get('BILI_TASK_PIN')
-    if env_pin and Path(env_pin).resolve() != marker.resolve():
-        raise SystemExit('BILI_TASK_PIN 不属于当前场次')
+    ensure_session_pin(config)
     check_task(config, 'sessions')
     print(json.dumps(accept_recovery(config, args.shard, args.plan_id, args.bundle, args.model, apply=args.apply,
                                      project_revision=args.project_revision),
