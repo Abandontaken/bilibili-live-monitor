@@ -34,11 +34,12 @@ def validate_settings(config, rooms):
         raise ValueError('final_concurrency须为1到10的整数')
     if not isinstance(config.get('final_subagent', 'general'), str) or not config.get('final_subagent', 'general').strip():
         raise ValueError('final_subagent须为非空agent名称')
-    if config.get('final_subagent') in ('cursor_cli_grok', 'grok_build_cli'):
+    from .cursor_finalize import BACKENDS
+    if config.get('final_subagent') in BACKENDS:
         if 'final_model' not in config:
             raise ValueError('CLI终审须显式设置final_model，禁止继承实时模型')
         if config.get('finalize_parallel', True) is not True:
-            raise ValueError('Cursor分片须启用finalize_parallel')
+            raise ValueError('CLI分片须启用finalize_parallel')
     if 'warehouse_database' in config and config['warehouse_database'] is not None:
         wh = config['warehouse_database']
         if not isinstance(wh, str) or not wh.strip() or not Path(wh).is_absolute():
@@ -49,6 +50,8 @@ def validate_settings(config, rooms):
             raise ValueError('session_workflow.talk_shard_max_windows须为1到500的整数')
     if 'talk_revert_non_high_edits' in config and type(config['talk_revert_non_high_edits']) is not bool:
         raise ValueError('session_workflow.talk_revert_non_high_edits须为布尔值')
+    if 'talk_local_patches' in config and type(config['talk_local_patches']) is not bool:
+        raise ValueError('session_workflow.talk_local_patches须为布尔值')
     if 'asr_max_concurrent' in config and config['asr_max_concurrent'] is not None:
         asr_conc = config['asr_max_concurrent']
         if type(asr_conc) is not int or not 1 <= asr_conc <= 32:
@@ -212,6 +215,8 @@ class SessionWorkflows:
             config['talk_shard_max_windows'] = cfg['talk_shard_max_windows']
         if 'talk_revert_non_high_edits' in cfg:
             config['talk_revert_non_high_edits'] = cfg['talk_revert_non_high_edits']
+        if 'talk_local_patches' in cfg:
+            config['talk_local_patches'] = cfg['talk_local_patches']
         if cfg.get('asr_max_concurrent') is not None:
             config['asr_max_concurrent'] = cfg['asr_max_concurrent']
         if cfg.get('asr_lock_dir'):

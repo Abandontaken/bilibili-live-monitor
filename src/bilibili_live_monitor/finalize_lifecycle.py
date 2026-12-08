@@ -3,6 +3,7 @@ import json
 import subprocess
 from pathlib import Path
 
+from .cursor_finalize import AGY_BACKEND, BACKENDS
 from .live_share import atomic_json
 from .session_ai import ai_control
 
@@ -132,18 +133,27 @@ def supervise(config, state, session, root, now, *, key='coordinator_watch', act
                     if root.name == 'talk_finalize' else '按原合同merge/校正重审/finish')
     uses_cli = (
         (key == 'audience_watch' and config.get('author_agent') in ('cursor_grok_cli', 'grok_build_cli'))
-        or (key != 'audience_watch' and config.get('final_subagent') in ('cursor_cli_grok', 'grok_build_cli'))
+        or (key != 'audience_watch' and config.get('final_subagent') in BACKENDS)
     )
     author = config.get('author_agent')
+    result_checks = ('按plan中各片冻结的result_format核对；local-patches-v1允许空edits，'
+                     '不要求模型输出全窗或指纹，程序负责重建；旧格式仍检查覆盖与指纹，'
+                     if root.name == 'talk_finalize' else '核验覆盖与指纹后')
+    candidate_action = (
+        'Antigravity 负责语义终审；成功候选调用 accept，由程序校验。'
+        '局部替换候选已有具体反馈时先用 revise --feedback-json 定点退修，勿伪报失败或重跑已接纳分片'
+        if root.name == 'talk_finalize' and config.get('final_subagent') == AGY_BACKEND else
+        '有候选则实质语义审核后accept'
+    )
     review_line = (
-        f'沿用原输入、原模型、已有结果和CLI回执。\n检查分片进度，有候选则实质语义审核后accept；'
+        f'沿用原输入、原模型、已有结果和CLI回执。\n检查分片进度，{candidate_action}；'
         f'有空位则按原合同补派未启动片或处理明确可重试的失败片；全部通过后{finish_steps}。'
         if uses_cli else
         f'检查既有结果和冻结输入；原分片由冻结的 {author} 子代理负责，不重派可能仍在写入的分片；全部通过后{finish_steps}。'
         if key == 'audience_watch' and author else
         f'执行路由未知，不得派发新分片；如既有结果全部通过则{finish_steps}。'
         if key == 'audience_watch' else
-        f'沿用原输入、原模型和已有分片结果。\n检查分片进度，未完成分片通过task派发给plan.json指定的subagent写入对应result路径，核验覆盖与指纹后{finish_steps}。'
+         f'沿用原输入、原模型和已有分片结果。\n检查分片进度，未完成分片通过task派发给plan.json指定的subagent写入对应result路径，{result_checks}{finish_steps}。'
     )
     if native:
         review_line = (

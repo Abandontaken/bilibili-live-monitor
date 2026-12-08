@@ -1,7 +1,30 @@
 # 工作记录
 
+## Antigravity 杂谈终审与定点退修
+
+- Antigravity 分片负责语义终审，证据不足就保留原文。成功退出并提交候选后，OpenCode 直接调用 `accept`，不再追加内容复审；程序继续校验冻结输入、候选格式和引文，再由 `talk_finalize finish` 入库。
+- 已有具体疑点时，在接纳前对局部替换分片使用 `cursor_finalize revise --kind talk_finalize --config … --shard … --feedback-json '[{"seq":1,"reason":"引文与改动无关"}]'`。原尝试的日志、候选和回执归档，同模型在新隔离目录按反馈复核；最多两轮，非反馈窗口的修改必须原样保留。进程失败仍走 `retry`，接纳和入库仍沿用原入口。
+
+## 杂谈终审注入房间上下文与同期非弹幕事件
+
+- `talk_finalize` 在冻结分片输入时新增两类只读上下文：`room_context`（房间名、本场粉丝牌、从数仓 `fact_session_presence` 统计的历史常客 Top 50，以及从同房历史高置信 `transcript_revisions` 提取的高频短词替换 Top 30）和 `events`（同 ±60 秒窗口内的送礼/上舰/SC 与去重未打码进房事件，ID 为 `e:<record_id>`）。
+- 整窗与局部替换两种候选校验均支持在 `evidence` 中引用同窗 `events`（`e:ID` + 原样昵称或全文）；`room_context` 仅作先验参考，提示词明确禁止把普通日常词强套成昵称或历史词。不改变 `PLAN_VERSION=2` 的输入摘要定义，既有已完成场次和缺数仓环境保持兼容。
+
+## 杂谈终审独立策略
+
+- 在 sessions 部署注册表旁原子维护 `talk_finalize_policy.json`，内容为 `{"talk_local_patches": true}` 或 `false`。终审首次冻结计划时读取，后续续跑以冻结分片格式为准。切换不要求采集进程加载新字段或重启。
+- 策略文件缺失时沿用单场 `talk_local_patches`（默认整窗）；策略存在时覆盖单场值，格式无效则拒绝创建新计划。固定在旧 sessions 版本的场次仍按原版本执行。
+
+## 杂谈终审局部替换候选
+
+- `session_workflow.talk_local_patches` 供新杂谈计划选择局部替换格式，默认关闭；已冻结的计划继续使用创建时的格式。模型只返回有证据的短替换，程序按原文定位并重建窗口，回填指纹，保留原入库接口。原生子代理和 CLI 分片走同一个校验器。
+- 通过现有自动化热加载切换 `session_workflow.talk_local_patches`：`true` 选择局部替换，`false` 或省略选择整窗。新初始化场次读取更新后的设置，已有场次配置和冻结计划不迁移。
+- 复核覆盖重复片段的唯一定位、拒绝重叠替换、原生与 Hydrogen 的候选合同，以及旧计划复用。`pytest -q` 1660 项通过，`ruff check src tests` 通过。
+
 ## 终审路由切换 CLI
 
+- 支持 `antigravity_cli_hydrogen` 执行音乐和杂谈终审分片，固定 Gemini 4 Hydrogen High。沿用总协调审核及入库流程；CLI 每次只读隔离目录内的单片输入，需成功退出并通过候选校验。
+- `set` 与 `schedule` 可用 `--executor-model` 独立核对原生分片模型。注册模型不匹配时拒绝切换，定时执行时再次核对；不修改 OpenCode 的 agent 定义。
 - 新增 `bili-live final-model`（`show` / `set` / `schedule` / `rollback`），把切换 `session_workflow.final_model` 与 `final_subagent` 收成一个入口。`set` 先用 `reload_plan` 预演服务端校验；预检对原生 agent 核对 OpenCode `/agent` 并默认跑一次父子 canary（只回复本次父子会话树的权限请求，只认目标 agent 的那次已完成 `task`，沿其子会话核对子模型与对标记文件的读取，并核对返回标记的父消息模型），对两个 CLI 分片后端核对 Launcher、`finalize_parallel` 与对应 CLI。通过后写前复读配置、只合并两个路由键、备份、原子写入并热加载；4xx 视为拒绝，其余未接受的结果都视为未知，一律先恢复原文件再记账，未知时再 reload 一次。`--migrate-live` 只改写已知进行中阶段、尚未提交终审且未冻结分片计划的场次 `config.json`，逐场先登记带原路由的写入意图、再复读改写并记完成，目标为 CLI 分片后端而该场未启用并行时跳过。`rollback` 只接受属于同一份配置、尚未回滚且当前默认路由仍等于该次写入值的回执（默认路由已恢复的中断回滚可续跑），进度记在 `rollback.json`。迁移与 runner 之间没有共同锁，runner 在同一轮内已开始提交终审的场次继续用它提交时的路由。
 - 验证：`pytest -q` 1639 项通过，`ruff check src tests` 通过。
 - 跟进修正：真实 OpenCode 上删除父会话会级联删除子会话，随后再删子会话返回 404；canary 清理把这种 404 视为已清理，不再因此误判未通过。`show` 只列出未收尾场次，已完成与 attention 场次只给出数量。
