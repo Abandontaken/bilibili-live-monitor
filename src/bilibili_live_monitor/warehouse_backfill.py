@@ -918,11 +918,12 @@ _POOL: dict[str, Any] = {}
 
 
 def _pool_init(warehouse, freshness_dir):
-    import json as _json
-
     _POOL['warehouse'] = Path(warehouse)
     _POOL['freshness_dir'] = Path(freshness_dir) if freshness_dir else None
-    _POOL['json'] = _json
+    # 每个 worker 只在启动时加载一次身份字典，任务间共享。
+    with closing(open_readonly_sqlite(_POOL['warehouse'])) as wh:
+        wh.execute('BEGIN')
+        _POOL['names'], _POOL['md5'], _POOL['faces'], _POOL['crc'] = _read_identity_dictionary(wh)
 
 
 def _run_session_task(task):
@@ -939,8 +940,7 @@ def _run_session_task(task):
             from .warehouse_remote_backfill import _session as remote_session
 
             def dictionary():
-                names, md5, faces = local_backfill_dictionary(_POOL['warehouse'])
-                return names, md5, faces, local_backfill_crc(_POOL['warehouse'])
+                return _POOL['names'], _POOL['md5'], _POOL['faces'], _POOL['crc']
 
             try:
                 status = remote_session(entry, _POOL['warehouse'], dictionary, execute, raw_target)
@@ -950,14 +950,6 @@ def _run_session_task(task):
     outcome = dict(outcome)
     outcome['seconds'] = round(time.monotonic() - started, 3)
     return outcome
-
-
-def local_backfill_dictionary(warehouse):
-    return _load_identity_dictionary(Path(warehouse))
-
-
-def local_backfill_crc(warehouse):
-    return _load_crc_index(Path(warehouse))
 
 
 def _backfill_pages(run, roots, started, execute, freshness, checkpoint, budget_seconds, summary_only,
@@ -1075,8 +1067,8 @@ def _backfill_pages(run, roots, started, execute, freshness, checkpoint, budget_
             from .warehouse_remote_backfill import _session as remote_session
 
             def dictionary():
-                names, md5, faces = local_backfill_dictionary(run.warehouse_path)
-                return names, md5, faces, local_backfill_crc(run.warehouse_path)
+                _, maps, linked = run.reader(run.warehouse_path)
+                return (*maps, linked[3])
 
             try:
                 status = remote_session(entry, run.warehouse_path, dictionary, execute, raw_target)
