@@ -24,6 +24,126 @@ def test_antigravity_packet_and_fixed_one_shot_command(tmp_path):
     assert '--sandbox' in argv and '--resume' not in argv
 
 
+def test_music_packet_keeps_frozen_input_and_uses_original_public_danmaku(tmp_path):
+    production = tmp_path / '000.input.json'
+    frozen = {'target_seqs': [42], 'windows': [{'seq': 42, 'fingerprint': 'abc'}],
+              'danmaku': [{'id': 'm:1', 'name': 'resolved-name', 'text': 'test', 'at': 'time'}]}
+    production.write_text(json.dumps(frozen))
+    (tmp_path / 'context.json').write_text(json.dumps({'events': [
+        ['danmaku', 'time', {'_record_id': 1, 'author': 'u***'}],
+    ]}))
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    lyrics = tmp_path / 'lyrics'
+    prompt, _ = cli.agy_packet(scratch, {'input': str(production)}, 'finalize', lyrics=lyrics)
+    packet = json.loads((scratch / 'input.json').read_text())
+    assert packet['windows'] == frozen['windows']
+    assert packet['danmaku'] == [{**frozen['danmaku'][0], 'name': 'u***'}]
+    assert json.loads(production.read_text()) == frozen
+    assert str(lyrics / 'index.jsonl') in prompt.read_text()
+    argv = cli.cli_command({'backend': cli.AGY_BACKEND, 'shard': '000'}, prompt, scratch, lyrics=lyrics)
+    assert argv[argv.index('--add-dir') + 1] == str(lyrics)
+
+
+def test_music_packet_passthrough_plain_names(tmp_path):
+    production = tmp_path / '000.input.json'
+    production.write_text(json.dumps({
+        'target_seqs': [42], 'windows': [{'seq': 42, 'fingerprint': 'abc'}],
+        'danmaku': [{'id': 'm:1', 'name': '路人甲', 'text': 'hi', 'at': 'time'}]}))
+    (tmp_path / 'context.json').write_text(json.dumps({'events': [
+        ['danmaku', 'time', {'_record_id': 1, 'author': '路人甲'}],
+    ]}))
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    cli.agy_packet(scratch, {'input': str(production)}, 'finalize')
+    packet = json.loads((scratch / 'input.json').read_text())
+    assert packet['danmaku'][0]['name'] == '路人甲'
+
+
+def test_music_packet_missing_mapping_raises(tmp_path):
+    production = tmp_path / '000.input.json'
+    production.write_text(json.dumps({
+        'target_seqs': [42], 'windows': [{'seq': 42, 'fingerprint': 'abc'}],
+        'danmaku': [{'id': 'm:9', 'name': 'x', 'text': 'hi', 'at': 'time'}]}))
+    (tmp_path / 'context.json').write_text(json.dumps({'events': []}))
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    with pytest.raises(ValueError, match='映射缺失'):
+        cli.agy_packet(scratch, {'input': str(production)}, 'finalize')
+
+
+def test_music_packet_malformed_context_event_raises(tmp_path):
+    production = tmp_path / '000.input.json'
+    production.write_text(json.dumps({
+        'target_seqs': [42], 'windows': [{'seq': 42, 'fingerprint': 'abc'}],
+        'danmaku': [{'id': 'm:1', 'name': 'x', 'text': 'hi', 'at': 'time'}]}))
+    (tmp_path / 'context.json').write_text(json.dumps({'events': [['danmaku', 'time', None]]}))
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    with pytest.raises(ValueError, match='结构不符'):
+        cli.agy_packet(scratch, {'input': str(production)}, 'finalize')
+
+
+def test_lyrics_snapshot_copies_into_scratch_and_never_touches_original(tmp_path):
+    library = tmp_path / 'library'
+    (library / 'songs').mkdir(parents=True)
+    (library / 'sources').mkdir()
+    (library / 'songs' / 'a.txt').write_text('歌词\n')
+    (library / 'sources' / 'a.json').write_text('{"url":"https://example.com"}\n')
+    (library / 'index.jsonl').write_text(json.dumps(
+        {'work_id': 'a', 'title': '示例', 'artist': '', 'status': 'ready',
+         'lyrics': str(library / 'songs' / 'a.txt'), 'source': str(library / 'sources' / 'a.json')}) + '\n')
+    before = (library / 'index.jsonl').read_bytes()
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    pinned = cli._lyrics_snapshot({'lyric_library': str(library)}, scratch)
+    assert pinned is not None and pinned[0] == library
+    snapshot = pinned[1]
+    row = json.loads((snapshot / 'index.jsonl').read_text().splitlines()[0])
+    assert row['lyrics'] == str(snapshot / 'songs' / 'a.txt')
+    assert row['source'] == str(snapshot / 'sources' / 'a.json')
+    assert json.loads((snapshot / 'sources' / 'a.json').read_text())['url'].startswith('https://')
+    assert str(library) not in row['lyrics'] and str(library) not in row['source']
+    (snapshot / 'songs' / 'a.txt').write_text('被分片改写\n')
+    assert (library / 'songs' / 'a.txt').read_text() == '歌词\n'
+    assert (library / 'index.jsonl').read_bytes() == before
+    assert cli._lyrics_snapshot({'lyric_library': str(tmp_path / 'empty')}, scratch) is None
+
+
+def test_worker_packet_failure_records_failed_state(tmp_path, monkeypatch):
+    import time as time_module
+
+    from bilibili_live_monitor.live_share_control import load_config
+
+    library = tmp_path / 'library'
+    (library / 'songs').mkdir(parents=True)
+    (library / 'index.jsonl').write_text('{"work_id":"a"}\n')
+    workspace = tmp_path / 'session'
+    (workspace / 'finalize' / 'cursor_workers').mkdir(parents=True)
+    start = '2030-01-01T12:00:00+08:00'
+    start_epoch = 1893470400.0  # epoch('2030-01-01T12:00:00+08:00')
+    input_data = {'plan_id': 'p1', 'target_seqs': [1], 'windows': [{'seq': 1, 'fingerprint': 'f'}],
+                  'danmaku': [{'id': 'm:9', 'name': 'x', 'text': 'hi', 'at': start}]}
+    (workspace / 'finalize' / '000.input.json').write_text(json.dumps(input_data))
+    (workspace / 'finalize' / 'context.json').write_text(json.dumps({'events': []}))
+    plan = {'id': 'p1', 'concurrency': 1, 'subagent': 'antigravity_cli_hydrogen', 'shards': [
+        {'input': str(workspace / 'finalize' / '000.input.json'),
+         'result': str(workspace / 'finalize' / '000.result.json'), 'targets': 1}]}
+    (workspace / 'finalize' / 'plan.json').write_text(json.dumps(plan))
+    config = {'content_mode': 'music', 'workspace': str(workspace), 'database': str(tmp_path / 'monitor.sqlite3'),
+              'room_id': '123', 'label': '测试', 'start_utc': start, 'live_start': '2030-01-01 12:00:00',
+              'deadline': start_epoch + 3600, 'lyric_library': str(library)}
+    (workspace / 'config.json').write_text(json.dumps(config))
+    (workspace / 'finalize' / 'cursor_workers' / '000.json').write_text(json.dumps(
+        {'state': 'submitting', 'token': 'a' * 32, 'shard': '000', 'backend': cli.AGY_BACKEND,
+         'plan_id': 'p1', 'model': cli.AGY_MODEL, 'created_at': time_module.time()}))
+    loaded = load_config(workspace / 'config.json')
+    monkeypatch.setattr('bilibili_live_monitor.deployment.require_running', lambda *a, **k: None)
+    state = cli.worker(loaded, 'finalize', '000', 'a' * 32)
+    assert state['state'] == 'failed' and state['error'].startswith('packet_build_failed:ValueError')
+    assert json.loads((workspace / 'finalize' / 'cursor_workers' / '000.json').read_text())['state'] == 'failed'
+
+
 @pytest.mark.parametrize(('code', 'status', 'has_file', 'valid'), [
     (0, 'SUCCESS', True, True), (3, 'ERROR', True, False), (0, 'ERROR', True, False), (0, 'SUCCESS', False, False),
 ])
