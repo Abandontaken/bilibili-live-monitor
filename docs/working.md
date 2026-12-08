@@ -1,5 +1,10 @@
 # 工作记录
 
+## Antigravity 杂谈终审与定点退修
+
+- Antigravity 分片负责语义终审，证据不足就保留原文。成功退出并提交候选后，OpenCode 直接调用 `accept`，不再追加内容复审；程序继续校验冻结输入、候选格式和引文，再由 `talk_finalize finish` 入库。
+- 已有具体疑点时，在接纳前对局部替换分片使用 `cursor_finalize revise --kind talk_finalize --config … --shard … --feedback-json '[{"seq":1,"reason":"引文与改动无关"}]'`。原尝试的日志、候选和回执归档，同模型在新隔离目录按反馈复核；最多两轮，非反馈窗口的修改必须原样保留。进程失败仍走 `retry`，接纳和入库仍沿用原入口。
+
 ## 杂谈终审注入房间上下文与同期非弹幕事件
 
 - `talk_finalize` 在冻结分片输入时新增两类只读上下文：`room_context`（房间名、本场粉丝牌、从数仓 `fact_session_presence` 统计的历史常客 Top 50，以及从同房历史高置信 `transcript_revisions` 提取的高频短词替换 Top 30）和 `events`（同 ±60 秒窗口内的送礼/上舰/SC 与去重未打码进房事件，ID 为 `e:<record_id>`）。

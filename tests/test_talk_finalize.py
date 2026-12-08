@@ -145,13 +145,86 @@ def test_patch_prompts_preserve_sparse_contract_for_native_and_hydrogen(setup, m
     monkeypatch.setattr(session_finalize, 'dispatch', lambda c, _, prompt, root, cb:
                         prompts.extend((prompt, coordinator_prompt(c, prompt, root))))
     module.submit(config, 'synthetic-session')
-    native, cli = prompts
-    assert '没有编辑的窗口无需列出' in native
+    base, cli = prompts
+    assert '全片不改则 edits=[]' in base
     assert '空 edits 合法，无须全窗覆盖或输出 fingerprint' in cli
     assert '目标覆盖、plan_id/fingerprint' not in cli
+    assert '默认调用 accept' in cli
+    assert 'revise 并附 --feedback-json' in cli
+    assert 'task(background=true)' not in cli
+    assert '核对跨片词语一致性' not in cli
+    assert '由你按原证据保守审核' not in cli
     packet, _ = agy_packet(Path(config['workspace']), module.prepare(config)['shards'][0], 'talk_finalize')
     assert '全片不改则 edits=[]' in packet.read_text()
+    assert '不要凭记忆复原歌词' in packet.read_text()
     assert '原样保留 seq 整数、fingerprint' not in packet.read_text()
+
+
+def test_revision_preserves_out_of_scope_edits():
+    from bilibili_live_monitor.cursor_finalize import check_revision_scope
+
+    one = {'seq': 1, 'old': '甲', 'new': '乙', 'reason': '存疑', 'evidence': []}
+    two = {'seq': 2, 'old': '丙', 'new': '丁', 'reason': '同窗支持', 'evidence': []}
+    feedback = [{'seq': 1, 'reason': '引文不支持该词'}]
+    previous = {'edits': [one, two]}
+    check_revision_scope(previous, {'edits': [two]}, feedback)
+    with pytest.raises(ValueError, match='反馈范围之外'):
+        check_revision_scope(previous, {'edits': []}, feedback)
+
+
+def test_revision_transport_failure_keeps_original_and_retries_with_feedback(setup, monkeypatch):
+    import errno
+
+    from bilibili_live_monitor import cursor_finalize as cli
+
+    config, _ = setup
+    config.update(talk_local_patches=True, final_subagent=cli.AGY_BACKEND, _config_path='/synthetic/config.json')
+    plan = module.prepare(config)
+    runs = Path(config['workspace']) / 'talk_finalize/cursor_workers'
+    runs.mkdir()
+    token = 'a' * 32
+    state = {'state': 'awaiting_coordinator_review', 'plan_id': plan['id'], 'shard': '000',
+             'token': token, 'backend': cli.AGY_BACKEND, 'exit_code': 0, 'ended_at': 1,
+             'cli_resolved_model': cli.AGY_MODEL, 'result_event': {'status': 'SUCCESS', 'conversation_id': 'old'}}
+    candidate = {'plan_id': plan['id'], 'edits': [
+        {'seq': 1, 'old': '今天', 'new': '今天，', 'reason': '停顿', 'evidence': []}]}
+    (runs / '000.json').write_text(json.dumps(state))
+    (runs / '000.result.json').write_text(json.dumps(candidate))
+    (runs / '000.launch.json').write_text('{"pid":1}')
+
+    def refuse(*_):
+        raise ConnectionRefusedError(errno.ECONNREFUSED, 'synthetic')
+
+    monkeypatch.setattr(cli, 'post', refuse)
+    feedback = [{'seq': 1, 'reason': '停顿证据存疑'}]
+    unlink = Path.unlink
+
+    def cannot_unlink_launch(path, *args, **kwargs):
+        if path == runs / '000.launch.json':
+            raise PermissionError('synthetic cleanup failure')
+        return unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as cleanup:
+        cleanup.setattr(Path, 'unlink', cannot_unlink_launch)
+        with pytest.raises(PermissionError, match='synthetic cleanup failure'):
+            cli.launch(config, 'talk_finalize', '000', feedback=feedback)
+    assert json.loads((runs / '000.json').read_text()) == state
+    assert json.loads((runs / '000.result.json').read_text()) == candidate
+    with pytest.raises(ConnectionRefusedError):
+        cli.launch(config, 'talk_finalize', '000', feedback=feedback)
+    archive = runs / 'revisions/000' / token
+    assert json.loads((archive / '000.json').read_text()) == state
+    assert json.loads((archive / '000.result.json').read_text()) == candidate
+    assert not (runs / '000.launch.json').exists() and not (runs / '000.result.json').exists()
+    failed = json.loads((runs / '000.json').read_text())
+    with pytest.raises(ValueError, match='原 Antigravity'):
+        cli.retry({**config, 'final_subagent': cli.GROK_BACKEND}, 'talk_finalize', '000')
+    monkeypatch.setattr(cli, 'post', lambda *_: {'pid': 2, 'diagnose_on_failure': False})
+    retried = cli.retry(config, 'talk_finalize', '000')
+    assert retried['revision'] == {'parent_token': token, 'round': 1, 'feedback': feedback}
+    assert retried['token'] != failed['token']
+    assert cli.launch(config, 'talk_finalize', '000')['token'] == retried['token']
+    assert not Path(plan['shards'][0]['result']).exists()
 
 
 def test_sessions_policy_is_read_when_freezing_and_cannot_change_existing_plans(setup, tmp_path, monkeypatch):
@@ -513,5 +586,3 @@ def test_full_review_mode_event_evidence_and_empty_quote_rejection(tmp_path, mon
                      'reason': '同窗进房昵称', 'evidence': [{'id': 'e:21', 'quote': '风铃草'}]}],
     }, ensure_ascii=False))
     assert module.finish(config)['rows'] == 1
-
-
