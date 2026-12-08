@@ -917,6 +917,8 @@ def coordinator_prompt(config, prompt, root):
                     .replace('优先--resume原CLI UUID且模型不变', '以同模型新建隔离分片尝试'))
         if agy_talk:
             rendered = '\n'.join(line for line in rendered.split('\n') if '优先用 task(background=true)' not in line)
+            rendered = rendered.replace('程序负责同会话回访，不创建临时脚本或定时任务。',
+                                        '程序负责同会话回访；协调员可使用专用自约入口，不创建其他定时任务。')
     elif backend == GROK_BACKEND:
         rendered = (rendered.replace('Cursor CLI', label).replace('所有Cursor', f'所有{label}')
                     .replace('stream init含CLI session_id', '终态JSON含CLI sessionId')

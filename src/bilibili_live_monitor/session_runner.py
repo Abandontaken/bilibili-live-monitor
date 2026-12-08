@@ -227,8 +227,8 @@ def advance(config, state, now):
             if talk_finalize.complete(config):
                 state['stage'] = 'finalizing'
             else:
-                from .finalize_lifecycle import supervise
-                supervise(config, state, state['final_session'], workspace / 'talk_finalize', now)
+                from .finalize_lifecycle import supervise_talk
+                supervise_talk(config, state, state['final_session'], workspace / 'talk_finalize', now)
             return
         if not state.get('final_session'):
             state['final_session'] = ensure_ai(config, 'finalize')
