@@ -24,6 +24,27 @@ def test_antigravity_packet_and_fixed_one_shot_command(tmp_path):
     assert '--sandbox' in argv and '--resume' not in argv
 
 
+def test_music_packet_keeps_frozen_input_and_uses_original_public_danmaku(tmp_path):
+    production = tmp_path / '000.input.json'
+    frozen = {'target_seqs': [42], 'windows': [{'seq': 42, 'fingerprint': 'abc'}],
+              'danmaku': [{'id': 'm:1', 'name': 'resolved-name', 'text': 'test', 'at': 'time'}]}
+    production.write_text(json.dumps(frozen))
+    (tmp_path / 'context.json').write_text(json.dumps({'events': [
+        ['danmaku', 'time', {'_record_id': 1, 'author': 'u***'}],
+    ]}))
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    lyrics = tmp_path / 'lyrics'
+    prompt, _ = cli.agy_packet(scratch, {'input': str(production)}, 'finalize', lyrics=lyrics)
+    packet = json.loads((scratch / 'input.json').read_text())
+    assert packet['windows'] == frozen['windows']
+    assert packet['danmaku'] == [{**frozen['danmaku'][0], 'name': 'u***'}]
+    assert json.loads(production.read_text()) == frozen
+    assert str(lyrics / 'index.jsonl') in prompt.read_text()
+    argv = cli.cli_command({'backend': cli.AGY_BACKEND, 'shard': '000'}, prompt, scratch, lyrics=lyrics)
+    assert argv[argv.index('--add-dir') + 1] == str(lyrics)
+
+
 @pytest.mark.parametrize(('code', 'status', 'has_file', 'valid'), [
     (0, 'SUCCESS', True, True), (3, 'ERROR', True, False), (0, 'ERROR', True, False), (0, 'SUCCESS', False, False),
 ])
