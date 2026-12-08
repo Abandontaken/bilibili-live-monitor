@@ -9,6 +9,7 @@ import os
 import sqlite3
 import time
 from bisect import bisect_right
+from collections import Counter
 from contextlib import ExitStack, closing
 from copy import deepcopy
 from functools import partial
@@ -587,10 +588,8 @@ class _SummaryInput:
         跳过解码，freshness 未失效时不再付出 json.loads 的代价。
         """
         if not self.has_gift:
-            result = hashlib.sha256()
-            for group in ('raw', 'items'):
-                result.update(group.encode() + b'\0')
-            return result.hexdigest(), ({'raw': [], 'items': [], 'segments': []} if decode else None)
+            # 与旧实现一致：无礼物场次对空输入取哈希，旧收据不因本轮改动集体失效。
+            return hashlib.sha256().hexdigest(), ({'raw': [], 'items': [], 'segments': []} if decode else None)
         result = hashlib.sha256()
         collected: dict[str, list] = {'raw': [], 'items': []}
         for group, table, at, field, extra, bounded, payload in self._group_specs():
@@ -907,9 +906,11 @@ def _session_mode(entry):
     except (OSError, ValueError):
         return None
     if cfg.get('local_only') is True:
-        return ('local', None)
+        return ('local', None, ())
     if cfg.get('local_only') is False and cfg.get('remote') and cfg.get('url'):
-        return ('remote', (cfg['remote'], cfg['url']))
+        from .warehouse_remote_backfill import _target_keys
+
+        return ('remote', (cfg['remote'], cfg['url']), _target_keys(cfg))
     return None
 
 
@@ -1008,12 +1009,44 @@ def _backfill_pages(run, roots, started, execute, freshness, checkpoint, budget_
         rotation = [entries_by_key[key] for key in keys[start:] + keys[:start]]
     else:
         rotation = [entries_by_key[key] for key in sorted(entries_by_key)]
-    # 未处理优先：没有收据的场次排最前，本轮新场次不等轮转；其余按既有轮转顺序。
-    work = ([e for e in rotation if digest(str(e)) not in receipted_keys]
-            + [e for e in rotation if digest(str(e)) in receipted_keys])
+    # 未处理优先：无收据的本地场次排最前，本轮新场次不等轮转；远程场次每轮都查，归入轮转类。
+    planned = []
+    targets: Counter = Counter()
+    for entry in rotation:
+        mode = _session_mode(entry)
+        if mode is None:
+            counts['skipped_local_entry_error'] += 1
+            continue
+        planned.append((entry, mode))
+        targets.update(x for x in mode[2] if x[1])
+    work = []
+    for entry, mode in planned:
+        if mode[0] == 'remote' and any(targets[x] > 1 for x in mode[2]):
+            # 与远程独立通道一致：共享发布目的地的场次全部保守跳过。
+            counts['skipped_shared_destination'] += 1
+            continue
+        work.append((entry, mode, mode[0] == 'local' and digest(str(entry)) not in receipted_keys))
+    work = [item for item in work if item[2]] + [item for item in work if not item[2]]
 
     processed = recomputed = failed = 0
     max_session_seconds = 0.0
+    done_positions: set[int] = set()
+    pointer = 0
+
+    def note_completion(index):
+        # 断点指针只在轮转类前缀全部确认完成后推进，避免乱序完成把未处理场次跳过。
+        nonlocal pointer
+        done_positions.add(index)
+        while pointer < len(work):
+            item = work[pointer]
+            if item[2]:
+                pointer += 1
+                continue
+            if pointer not in done_positions:
+                break
+            if checkpoint is not None:
+                write_private_json(checkpoint, {'version': 2, 'scope': scope, 'last': digest(str(item[0]))})
+            pointer += 1
 
     def absorb(outcome, entry, *, local):
         nonlocal processed, recomputed, failed, max_session_seconds
@@ -1032,11 +1065,11 @@ def _backfill_pages(run, roots, started, execute, freshness, checkpoint, budget_
         if seconds is not None:
             max_session_seconds = max(max_session_seconds, seconds)
 
-    def run_one(entry, mode):
+    def run_one(entry, kind, raw_target):
         # 本地异常直接上抛（与旧语义一致）：写回失败自动回滚等完整性信号不能被当作普通计数吞掉。
         # 远程发布按场次容错：单个 SSH/目标异常只计入 remote_failed，不终止整轮。
         session_started = time.monotonic()
-        if mode[0] == 'local':
+        if kind == 'local':
             outcome = dict(_process_single_session(entry, run, execute=execute, freshness=freshness))
         else:
             from .warehouse_remote_backfill import _session as remote_session
@@ -1046,7 +1079,7 @@ def _backfill_pages(run, roots, started, execute, freshness, checkpoint, budget_
                 return names, md5, faces, local_backfill_crc(run.warehouse_path)
 
             try:
-                status = remote_session(entry, run.warehouse_path, dictionary, execute, mode[1])
+                status = remote_session(entry, run.warehouse_path, dictionary, execute, raw_target)
                 outcome = {'status': status}
             except Exception as exc:  # noqa: BLE001
                 outcome = {'status': 'remote_failed', 'error': f'{type(exc).__name__}: {exc}'}
@@ -1054,58 +1087,46 @@ def _backfill_pages(run, roots, started, execute, freshness, checkpoint, budget_
         return outcome
 
     if workers <= 1:
-        for entry in work:
+        for index, (entry, mode, _front) in enumerate(work):
             if budget_seconds is not None and time.monotonic() - started >= budget_seconds:
                 break
-            mode = _session_mode(entry)
-            if mode is None:
-                counts['skipped_local_entry_error'] += 1
-                continue
-            outcome = run_one(entry, mode)
+            outcome = run_one(entry, mode[0], mode[1])
             absorb(outcome, entry, local=mode[0] == 'local')
-            if checkpoint is not None and digest(str(entry)) in receipted_keys:
-                write_private_json(checkpoint, {'version': 2, 'scope': scope, 'last': digest(str(entry))})
+            note_completion(index)
     else:
         from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 
-        if freshness is not None:
+        if execute and freshness is not None:
             freshness.ensure_key()
         cursor = 0
         with ProcessPoolExecutor(max_workers=workers, initializer=_pool_init,
                                  initargs=(str(run.warehouse_path),
                                            str(freshness.directory) if freshness is not None else None)) as pool:
-            futures = {}
+            futures: dict[Any, int] = {}
+
+            def drain(done):
+                for future in done:
+                    index = futures.pop(future)
+                    entry, mode, _front = work[index]
+                    absorb(future.result(), entry, local=mode[0] == 'local')
+                    note_completion(index)
+
             while cursor < len(work) or futures:
-                now = time.monotonic()
-                budget_open = budget_seconds is None or now - started < budget_seconds
-                while (cursor < len(work) and budget_open
-                       and len(futures) < workers * 2):
-                    entry = work[cursor]
-                    mode = _session_mode(entry)
-                    if mode is None:
-                        counts['skipped_local_entry_error'] += 1
-                        cursor += 1
-                        continue
+                budget_open = budget_seconds is None or time.monotonic() - started < budget_seconds
+                while cursor < len(work) and budget_open and len(futures) < workers * 2:
+                    entry, mode, _front = work[cursor]
                     future = pool.submit(_run_session_task, (mode[0], str(entry), mode[1], execute))
-                    futures[future] = (entry, mode[0])
+                    futures[future] = cursor
                     cursor += 1
                 if not futures:
                     break
                 done, _ = wait(list(futures), timeout=1.0, return_when=FIRST_COMPLETED)
-                for future in done:
-                    entry, is_local = futures.pop(future)
-                    absorb(future.result(), entry, local=is_local == 'local')
-                    if checkpoint is not None and is_local == 'local' and digest(str(entry)) in receipted_keys:
-                        write_private_json(checkpoint, {'version': 2, 'scope': scope, 'last': digest(str(entry))})
+                drain(done)
                 if not budget_open:
                     # 预算用尽：不再提交新任务；在途任务自然收尾。
                     while futures:
                         done, _ = wait(list(futures), return_when=FIRST_COMPLETED)
-                        for future in done:
-                            entry, is_local = futures.pop(future)
-                            absorb(future.result(), entry, local=is_local == 'local')
-                            if checkpoint is not None and is_local == 'local' and digest(str(entry)) in receipted_keys:
-                                write_private_json(checkpoint, {'version': 2, 'scope': scope, 'last': digest(str(entry))})
+                        drain(done)
                     break
 
     return {
@@ -1115,7 +1136,7 @@ def _backfill_pages(run, roots, started, execute, freshness, checkpoint, budget_
         'dictionary_known_uids': len(run.maps[0]),
         'dictionary_unique_faces': len(run.maps[2]),
         'counts': counts,
-        'progress': {'processed': processed, 'candidates': len(entries), 'freshness_enabled': freshness is not None,
-                     'budget_exhausted': processed < len(entries), 'recomputed': recomputed,
+        'progress': {'processed': processed, 'candidates': len(work), 'freshness_enabled': freshness is not None,
+                     'budget_exhausted': processed < len(work), 'recomputed': recomputed,
                      'max_session_seconds': round(max_session_seconds, 3)},
     }

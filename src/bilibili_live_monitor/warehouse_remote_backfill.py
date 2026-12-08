@@ -364,7 +364,7 @@ def backfill_remote_pages(warehouse, roots, *, execute=False):
         if dictionary is None:
             dictionary = local_backfill._load_identity_dictionary(warehouse)
             crc_index = local_backfill._load_crc_index(warehouse)
-        return dictionary, crc_index
+        return (*dictionary, crc_index)
 
     for root in sorted({root.resolve() for root in roots}):
         for entry in sorted(root.iterdir()):
