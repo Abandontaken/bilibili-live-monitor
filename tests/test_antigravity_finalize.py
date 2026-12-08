@@ -96,7 +96,9 @@ def test_lyrics_snapshot_copies_into_scratch_and_never_touches_original(tmp_path
     before = (library / 'index.jsonl').read_bytes()
     scratch = tmp_path / 'scratch'
     scratch.mkdir()
-    snapshot = cli._lyrics_snapshot({'lyric_library': str(library)}, scratch)
+    pinned = cli._lyrics_snapshot({'lyric_library': str(library)}, scratch)
+    assert pinned is not None and pinned[0] == library
+    snapshot = pinned[1]
     row = json.loads((snapshot / 'index.jsonl').read_text().splitlines()[0])
     assert row['lyrics'] == str(snapshot / 'songs' / 'a.txt')
     assert row['source'] == str(snapshot / 'sources' / 'a.json')
