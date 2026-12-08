@@ -50,8 +50,8 @@ def test_atomic_versioned_commit_replay_and_overlay_keep_original(setup):
     assert not module.complete(config)
 
 
-@pytest.mark.parametrize('empty', [True, False])
-def test_runner_requires_frozen_talk_input_before_creating_session(setup, monkeypatch, empty):
+@pytest.mark.parametrize('text', ['', ' \t\n', '有可终审的转写。'])
+def test_runner_requires_frozen_talk_input_before_creating_session(setup, monkeypatch, text):
     from bilibili_live_monitor import session_runner
 
     config, segments = setup
@@ -66,9 +66,9 @@ def test_runner_requires_frozen_talk_input_before_creating_session(setup, monkey
         return 'synthetic-session'
 
     monkeypatch.setattr(session_runner, 'ensure_ai', create)
-    if empty:
-        for segment in segments:
-            segment['text'] = ''
+    for segment in segments:
+        segment['text'] = text
+    if not text.strip():
         with pytest.raises(ValueError, match='没有可精修的本场转写'):
             session_runner.advance(config, state, 0)
         assert created == [] and 'final_session' not in state

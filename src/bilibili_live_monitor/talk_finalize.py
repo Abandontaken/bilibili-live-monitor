@@ -44,9 +44,9 @@ def _plan_id(config, windows, cutoff, chat, *, version=PLAN_VERSION):
     return digest(body)
 
 
-def _frozen_input_with_source(config):
+def _frozen_input_with_source(config, *, require_nonblank=False):
     windows, cutoff, source = _input(config)
-    if not windows:
+    if not windows or (require_nonblank and not any(window['text'].strip() for window in windows)):
         raise ValueError('没有可精修的本场转写')
     lower = epoch(config['start_utc'])
     plan_path = Path(config['workspace']) / 'talk_finalize' / 'plan.json'
@@ -123,7 +123,8 @@ def prepare(config):
             raise ValueError('杂谈冻结输入已变化')
         return plan
     use_local_patches = local_patches_enabled(config)
-    ident, windows, chat, cutoff, wh_used, session_source = _frozen_input_with_source(config)
+    # New plans need actual text; existing plan inputs and fingerprints stay unchanged.
+    ident, windows, chat, cutoff, wh_used, session_source = _frozen_input_with_source(config, require_nonblank=True)
     room_context = extract_room_context(config, session_source)
     max_windows = config.get('talk_shard_max_windows', 18)
     if type(max_windows) is not int or max_windows < 1:
