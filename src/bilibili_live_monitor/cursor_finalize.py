@@ -658,12 +658,15 @@ def load_window_recovery(root, plan, shard, kind, state, runs):
     name = state['shard']
     archive = runs / 'history' / name / token
     parent = json.loads((archive / f'{name}.json').read_text())
+    if not isinstance(parent, dict) or not isinstance(parent.get('result_event'), dict):
+        raise ValueError('逐窗恢复原回执格式无效')
     path = archive / f'{name}.window-recovery.json'
     data = path.read_bytes()
     if (kind != 'talk_finalize' or state.get('backend') != AGY_BACKEND or state.get('model') != AGY_MODEL
             or parent.get('token') != token or parent.get('shard') != name or parent.get('plan_id') != plan['id']
             or parent.get('backend') != AGY_BACKEND or parent.get('cli_resolved_model') != AGY_MODEL
             or parent.get('state') != 'failed' or parent.get('exit_code') != 0
+            or parent.get('window_recovery_input_sha256') != shard['input_sha256']
             or parent.get('result_event', {}).get('status') != 'SUCCESS'
             or parent.get('window_recovery_sha256') != hashlib.sha256(data).hexdigest()):
         raise ValueError('逐窗恢复包与原回执绑定不符')
@@ -697,6 +700,7 @@ def agy_validate_output(root, plan, shard, kind, candidate, state, runs, packet)
         path = runs / f"{state['shard']}.window-recovery.json"
         atomic_json(path, {'previous': candidate, 'feedback': feedback})
         state['window_recovery_sha256'] = _sha(path)
+        state['window_recovery_input_sha256'] = shard['input_sha256']
         raise
     if packet is not None:
         check_revision_scope(packet['previous'], candidate, packet['feedback'])

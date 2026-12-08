@@ -112,11 +112,11 @@ def test_antigravity_recovery_rejects_wrong_target_even_when_an_earlier_window_i
     assert not (tmp_path / '000.window-recovery.json').exists()
 
 
-@pytest.mark.parametrize('second', ['fallback', 'missing_archive', 'cli_error'])
+@pytest.mark.parametrize('second', ['fallback', 'missing_archive', 'malformed_receipt', 'changed_input', 'cli_error'])
 def test_antigravity_window_recovery_dispatch_and_accept(tmp_path, monkeypatch, patch_attempt, second):
     from bilibili_live_monitor import deployment, session_budget
 
-    _, shard, candidate = patch_attempt
+    inputs, shard, candidate = patch_attempt
     shard['result'] = str(tmp_path / '000.result.json')
     plan = {'id': 'frozen'}
     config = {'_config_path': 'unused'}
@@ -145,12 +145,24 @@ def test_antigravity_window_recovery_dispatch_and_accept(tmp_path, monkeypatch, 
     monkeypatch.setattr(cli.subprocess, 'Popen', run)
     first = cli.launch(config, kind, name)
     assert cli.worker(config, kind, name, first['token'])['state'] == 'failed'
+    if second == 'changed_input':
+        from pathlib import Path
+
+        inputs['room_context'] = {'name': '示例房间'}
+        Path(shard['input']).write_text(json.dumps(inputs))
+        shard['input_sha256'] = digest(inputs)
+        with pytest.raises(ValueError, match='绑定不符'):
+            cli.retry(config, kind, name)
+        assert len(calls) == 1
+        return
     resumed = cli.retry(config, kind, name)
     assert resumed['window_recovery_parent'] == first['token']
     with pytest.raises(ValueError, match='启动身份不符'):
         cli.worker(config, kind, name, first['token'])
     if second == 'missing_archive':
         (runs / 'history' / name / first['token'] / '000.window-recovery.json').unlink()
+    if second == 'malformed_receipt':
+        (runs / 'history' / name / first['token'] / '000.json').write_text('{"result_event":null}')
     state = cli.worker(config, kind, name, resumed['token'])
     if second == 'fallback':
         assert state['state'] == 'awaiting_coordinator_review' and state['fallback_seqs'] == [1]
@@ -159,5 +171,5 @@ def test_antigravity_window_recovery_dispatch_and_accept(tmp_path, monkeypatch, 
     else:
         assert state['state'] == 'failed' and 'fallback_seqs' not in state
         assert not (runs / '000.result.json').exists()
-        if second == 'missing_archive':
+        if second in ('missing_archive', 'malformed_receipt'):
             assert state['error'].startswith('invalid_window_recovery_packet:') and len(calls) == 1
