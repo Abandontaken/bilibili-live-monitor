@@ -251,7 +251,7 @@ def cli_command(state, prompt, runs, *, lyrics=None):
 
 
 def _lyrics_snapshot(config, cwd):
-    """把歌词库快照复制进分片隔离目录并重写索引指向副本；分片只能改副本，原库不受 --add-dir 影响。"""
+    """把歌词库快照复制进分片隔离目录并重写索引指向副本；返回 (解析出的库版本根, 副本路径)。"""
     from .local_lyrics import library_root
 
     root = library_root(config)
@@ -262,6 +262,8 @@ def _lyrics_snapshot(config, cwd):
     rows = []
     for line in (destination / 'index.jsonl').read_text().splitlines():
         row = json.loads(line)
+        if not isinstance(row, dict):
+            raise ValueError('歌词索引行结构不符')
         for key in ('lyrics', 'source'):
             value = row.get(key)
             if isinstance(value, str):
@@ -271,7 +273,7 @@ def _lyrics_snapshot(config, cwd):
                     row[key] = None
         rows.append(json.dumps(row, ensure_ascii=False))
     (destination / 'index.jsonl').write_text('\n'.join(rows) + '\n')
-    return destination
+    return root, destination
 
 
 def agy_packet(scratch, shard, kind, revision_packet=None, *, window_recovery=False, lyrics=None):
@@ -283,8 +285,12 @@ def agy_packet(scratch, shard, kind, revision_packet=None, *, window_recovery=Fa
     if kind == 'finalize':
         frozen = Path(shard['input'])
         data = json.loads(frozen.read_text())
+        if not isinstance(data, dict):
+            raise ValueError('分片输入顶层结构不符')
         if data.get('danmaku'):
             context = json.loads((frozen.parent / 'context.json').read_text())
+            if not isinstance(context, dict) or not isinstance(context.get('events'), list):
+                raise ValueError('context事件结构不符')
             authors = {}
             for kind_, _, event in context['events']:
                 if kind_ != 'danmaku':
@@ -545,13 +551,16 @@ def worker(config, kind, shard_id, token):
                     prior = runs / 'revisions' / shard_id / revision['parent_token'] / output.name
                     packet = {'previous': json.loads(prior.read_text()), 'feedback': revision['feedback']}
                 if kind == 'finalize':
-                    lyrics = _lyrics_snapshot(config, cwd)
+                    pinned = _lyrics_snapshot(config, cwd)
+                    if pinned is not None:
+                        lyrics_root, lyrics = pinned
+                        state['lyrics_library'] = str(lyrics_root)
                 prompt, candidate_path = agy_packet(cwd, shard, kind, packet,
                                                     window_recovery=bool(recovery_parent), lyrics=lyrics)
             else:
                 prompt.write_text(worker_prompt(config, root, shard, output, kind, read_only=grok))
             command = cli_command(state, prompt, runs, lyrics=lyrics)
-        except (OSError, ValueError, KeyError, TypeError) as error:
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
             state.update(state='failed', ended_at=time.time(),
                          error=f'packet_build_failed:{type(error).__name__}:{str(error)[:200]}')
             atomic_json(path, state)
@@ -565,7 +574,14 @@ def worker(config, kind, shard_id, token):
         state['command'] = command
         stdout = runs / f'{shard_id}.stdout.jsonl'
         stderr = runs / f'{shard_id}.stderr.log'
-        with stdout.open('wb') as out, stderr.open('wb') as err:
+        try:
+            out_stream, err_stream = stdout.open('wb'), stderr.open('wb')
+        except OSError as error:
+            state.update(state='failed', ended_at=time.time(),
+                         error=f'output_open_failed:{type(error).__name__}')
+            atomic_json(path, state)
+            return state
+        with out_stream as out, err_stream as err:
             try:
                 require_running('crm' if kind == 'audience_finalize' else 'sessions')
             except MaintenancePaused:

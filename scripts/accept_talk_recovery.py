@@ -128,10 +128,11 @@ def accept_recovery(config, shard_id, plan_id, bundle, model, *, apply=False, pr
         if not apply:
             return {**manifest, 'state': 'validated', 'edits': len(candidate['edits'])}
 
-        intent_path = runs / 'recovery' / shard_id / 'intent.json'
+        intent_path = runs / 'recovery' / shard_id / f'intent-{original["token"]}.json'
         intent = recovery_intent(conversation, original_bytes, candidate, artifacts)
+        intent_path.parent.mkdir(parents=True, exist_ok=True)
         if intent_path.is_file() and json.loads(intent_path.read_bytes()) != intent:
-            raise ValueError('该分片已有未完成的另一份恢复证据，不能换证据续跑')
+            raise ValueError('该次尝试已有未完成的另一份恢复证据，不能换证据续跑')
         atomic_json(intent_path, intent)
         audit.mkdir(parents=True, exist_ok=True)
         if not archive.exists():

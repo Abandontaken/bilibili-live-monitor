@@ -23,7 +23,8 @@ def agent_prompt(config, *, final=False):
         return ''
     registration = shlex.join([sys.executable, '-m', 'bilibili_live_monitor', 'live-share', 'register-song',
         '--config', config['_config_path']])
-    owner = ('子任务只在自己的result中报告作品ID及来源文件路径，不修改来源登记；由总协调统一执行登记。'
+    owner = ('子任务只在自己的result中报告song_sources（title、work_id），不修改来源登记；'
+             '总协调按work_id在本场歌词库索引解析source，只登记ready/partial且source非空的条目。'
              if final else '确认与本场实际唱词匹配后，由你执行登记。')
     return f'''
 本地复核歌词库（优先于下述或前述联网查歌规则）：{root}
