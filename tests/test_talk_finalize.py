@@ -306,3 +306,212 @@ def test_automation_capture_overrides_env_for_direct_cutover(tmp_path, monkeypat
     assert settings.asr_enabled is False
     assert settings.audio_format == 'opus'
     assert settings.audio_bitrate == '32k'
+
+
+def test_shard_events_and_room_context_injected_and_citable(tmp_path, monkeypatch):
+    from bilibili_live_monitor.cursor_finalize import validate_candidate
+    from bilibili_live_monitor.finalize_context import extract_room_context, shard_events
+
+    database = tmp_path / 'monitor.sqlite3'
+    with sqlite3.connect(database) as db:
+        db.execute('''CREATE TABLE transcript_revisions(
+            workflow_key TEXT NOT NULL, plan_id TEXT NOT NULL, seq INTEGER NOT NULL,
+            position INTEGER NOT NULL, data TEXT NOT NULL,
+            PRIMARY KEY(workflow_key, plan_id, seq))''')
+        prior_rows = [
+            ('今天小东开播了。', '今天小动开播了。', 'high'),
+            ('欢迎来到小东直播间。', '欢迎来到小动直播间。', 'high'),
+            ('小东今天唱首歌。', '小动今天唱首歌。', 'high'),
+            ('昨天人机票很多。', '昨天人气票很多。', 'high'),
+            ('送一张人机票。', '送一张人气票。', 'high'),
+            ('谢谢人机票。', '谢谢人气票。', 'high'),
+            ('这是低置信测试。', '这是低致信测试。', 'low'),
+        ]
+        for idx, (orig, corr, conf) in enumerate(prior_rows):
+            payload = {'seq': idx, 'text': orig, 'corrected_text': corr, 'confidence': conf}
+            db.execute('INSERT INTO transcript_revisions VALUES(?,?,?,?,?)',
+                       ('prior_session_1', 'p1', idx, idx, json.dumps(payload, ensure_ascii=False)))
+
+    wh_db = tmp_path / 'warehouse.sqlite3'
+    with sqlite3.connect(wh_db) as wh:
+        wh.execute('''CREATE TABLE dim_rooms(
+            room_id TEXT PRIMARY KEY, room_label TEXT, short_room_id TEXT, last_seen_ts REAL)''')
+        wh.execute("INSERT INTO dim_rooms VALUES('900001', '示例主播小动', NULL, 100.0)")
+        wh.execute('''CREATE TABLE dim_sessions(
+            session_key TEXT PRIMARY KEY, room_id TEXT, start_ts REAL)''')
+        wh.execute("INSERT INTO dim_sessions VALUES('prior_session_1', '900001', 100.0)")
+        wh.execute("INSERT INTO dim_sessions VALUES('current_session', '900001', 200.0)")
+        wh.execute('''CREATE TABLE dim_users(uid INTEGER PRIMARY KEY, latest_uname TEXT)''')
+        wh.executemany('INSERT INTO dim_users VALUES(?,?)', [
+            (1, '舰长星辰'),
+            (2, '常客秋枫'),
+            (3, '某***'),
+            (4, '神秘人'),
+        ])
+        wh.execute('''CREATE TABLE fact_session_presence(
+            session_key TEXT, room_id TEXT, resolved_uid INTEGER,
+            danmaku_count INTEGER, gift_event_count INTEGER, guard_level INTEGER)''')
+        wh.executemany('INSERT INTO fact_session_presence VALUES(?,?,?,?,?,?)', [
+            ('prior_session_1', '900001', 1, 5, 2, 3),
+            ('prior_session_1', '900001', 2, 30, 1, 0),
+            ('prior_session_1', '900001', 3, 50, 0, 0),
+            ('prior_session_1', '900001', 4, 40, 0, 0),
+        ])
+
+    segments = [
+        {'seq': 1, 'start_utc': '2030-01-01T00:00:00Z', 'end_utc': '2030-01-01T00:00:30Z',
+         'text': '欢迎风铃来到小东直播间，谢谢星辰的棒棒糖。', 'is_final': True},
+    ]
+    items = [
+        ('danmaku', '2030-01-01T00:00:05Z', {
+            '_record_id': 10, 'author': '常客秋枫', 'text': '晚上好',
+            'medal': {'room_id': '900001', 'name': '心动牌', 'level': 12},
+        }),
+        ('entry', '2030-01-01T00:00:06Z', {'_record_id': 11, 'author': '风铃草', 'text': '进入直播间'}),
+        ('entry', '2030-01-01T00:00:07Z', {'_record_id': 12, 'author': '风铃草', 'text': '进入直播间'}),
+        ('entry', '2030-01-01T00:00:08Z', {'_record_id': 13, 'author': '匿***', 'text': '进入直播间'}),
+        ('gift', '2030-01-01T00:00:09Z', {
+            '_record_id': 14, 'author': '舰长星辰', 'text': '赠送 棒棒糖 ×1 · 礼物价值 ¥0.10',
+        }),
+        ('gift', '2030-01-01T00:00:10Z', {
+            '_record_id': 15, 'author': '神秘人', 'sender_hidden': True, 'text': '赠送 小心心 ×1',
+        }),
+    ]
+    source = {'segments': segments, 'items': items}
+    config = {
+        'workspace': str(tmp_path), 'database': str(database), 'warehouse_database': str(wh_db),
+        'room_id': '900001', 'workflow_key': 'current_session', 'start_utc': '2030-01-01T00:00:00Z',
+        'talk_local_patches': True,
+    }
+    monkeypatch.setattr(module, 'source_at_cutoff', lambda cfg: ({}, 1893459000, source))
+
+    ev = shard_events(source, 0, 1893459000)
+    assert [e['id'] for e in ev] == ['e:11', 'e:14', 'e:15']
+    assert ev[0] == {'id': 'e:11', 'at': '2030-01-01T00:00:06Z', 'kind': 'entry', 'name': '风铃草', 'text': ''}
+    assert ev[2]['name'] == '' and ev[2]['text'] == '赠送 小心心 ×1'
+
+    ctx = extract_room_context(config, source)
+    assert ctx['room_label'] == '示例主播小动'
+    assert ctx['medal_name'] == '心动牌'
+    assert ctx['regular_viewers'] == ['舰长星辰', '常客秋枫']
+    assert {'old': '小东', 'new': '小动', 'count': 3} in ctx['historical_corrections']
+    assert {'old': '人机票', 'new': '人气票', 'count': 3} in ctx['historical_corrections']
+    assert all(c['old'] != '机票' for c in ctx['historical_corrections'])
+    assert all(c['old'] != '低置信' for c in ctx['historical_corrections'])
+
+    plan = module.prepare(config)
+    shard = plan['shards'][0]
+    shard_input = json.loads(Path(shard['input']).read_text())
+    assert shard_input['room_context'] == ctx
+    assert [e['id'] for e in shard_input['events']] == ['e:11', 'e:14', 'e:15']
+
+    candidate = {
+        'plan_id': plan['id'],
+        'edits': [
+            {'seq': 1, 'old': '风铃', 'new': '风铃草', 'reason': '同窗进房昵称',
+             'evidence': [{'id': 'e:11', 'quote': '风铃草'}]},
+            {'seq': 1, 'old': '小东', 'new': '小动', 'reason': 'room_context 历史高频校正',
+             'evidence': []},
+        ],
+    }
+    assert validate_candidate(tmp_path, plan, shard, 'talk_finalize', candidate) == candidate
+    bad_event_ref = {
+        'plan_id': plan['id'],
+        'edits': [{'seq': 1, 'old': '风铃', 'new': '风铃草', 'reason': '错引',
+                   'evidence': [{'id': 'e:999', 'quote': '风铃草'}]}],
+    }
+    with pytest.raises(ValueError, match='依据不匹配'):
+        validate_candidate(tmp_path, plan, shard, 'talk_finalize', bad_event_ref)
+
+    Path(shard['result']).write_text(json.dumps(candidate, ensure_ascii=False))
+    assert module.finish(config)['rows'] == 1
+    rows = module.completed_rows(config)
+    assert rows[0]['corrected_text'] == '欢迎风铃草来到小动直播间，谢谢星辰的棒棒糖。'
+    assert rows[0]['evidence'] == [{'id': 'e:11', 'quote': '风铃草'}]
+
+
+def test_room_context_short_room_id_dedup_plans_and_degradation(tmp_path):
+    from bilibili_live_monitor.finalize_context import extract_room_context
+
+    database = tmp_path / 'monitor.sqlite3'
+    with sqlite3.connect(database) as db:
+        db.execute('''CREATE TABLE transcript_revisions(
+            workflow_key TEXT NOT NULL, plan_id TEXT NOT NULL, seq INTEGER NOT NULL,
+            position INTEGER NOT NULL, data TEXT NOT NULL,
+            PRIMARY KEY(workflow_key, plan_id, seq))''')
+        # 同一场两个 plan_id，仅最新 plan_id 计入，避免重复计数跨过 min_count=3。
+        old_payload = json.dumps({'seq': 1, 'text': '偶发错词。', 'corrected_text': '偶发新词。', 'confidence': 'high'}, ensure_ascii=False)
+        for pid in ('old_p1', 'old_p2', 'latest_p3'):
+            db.execute('INSERT INTO transcript_revisions VALUES(?,?,?,?,?)', ('s_prior', pid, 1, 0, old_payload))
+
+    wh_db = tmp_path / 'warehouse.sqlite3'
+    with sqlite3.connect(wh_db) as wh:
+        wh.execute('''CREATE TABLE dim_rooms(
+            room_id TEXT PRIMARY KEY, room_label TEXT, short_room_id TEXT, last_seen_ts REAL)''')
+        wh.execute("INSERT INTO dim_rooms VALUES('9900001', '短号归并主播', '123', 100.0)")
+        wh.execute('CREATE TABLE dim_sessions(session_key TEXT PRIMARY KEY, room_id TEXT, start_ts REAL)')
+        wh.execute("INSERT INTO dim_sessions VALUES('s_prior', '9900001', 100.0)")
+        wh.execute('CREATE TABLE dim_users(uid INTEGER PRIMARY KEY, latest_uname TEXT)')
+        wh.execute("INSERT INTO dim_users VALUES(10, '归并常客')")
+        wh.execute('''CREATE TABLE fact_session_presence(
+            session_key TEXT, room_id TEXT, resolved_uid INTEGER,
+            danmaku_count INTEGER, gift_event_count INTEGER, guard_level INTEGER)''')
+        wh.execute("INSERT INTO fact_session_presence VALUES('s_prior', '9900001', 10, 5, 0, 0)")
+
+    # 仅传短房号也能通过 dim_rooms 映射查到规范长号的常客与历史场次，且多 plan_id 不重复累加。
+    ctx = extract_room_context(
+        {'room_id': '123', 'workflow_key': 's_curr', 'database': str(database), 'warehouse_database': str(wh_db)},
+        {'items': []},
+    )
+    assert ctx['room_label'] == '短号归并主播'
+    assert ctx['regular_viewers'] == ['归并常客']
+    assert 'historical_corrections' not in ctx
+
+    # 缺数仓、缺表/缺列时优雅降级不崩。
+    degraded = extract_room_context(
+        {'room_id': '123', 'label': '本地标签', 'database': str(tmp_path / 'missing.sqlite3'),
+         'warehouse_database': str(tmp_path / 'missing_wh.sqlite3')},
+        {'items': []},
+    )
+    assert degraded == {'room_id': '123', 'room_label': '本地标签'}
+
+
+def test_full_review_mode_event_evidence_and_empty_quote_rejection(tmp_path, monkeypatch):
+    database = tmp_path / 'monitor.sqlite3'
+    with sqlite3.connect(database) as db:
+        db.execute('CREATE TABLE original(text TEXT)')
+    segments = [
+        {'seq': 1, 'start_utc': '2030-01-01T00:00:00Z', 'end_utc': '2030-01-01T00:00:30Z',
+         'text': '欢迎风铃来到直播间。', 'is_final': True},
+    ]
+    items = [
+        ('entry', '2030-01-01T00:00:05Z', {'_record_id': 21, 'author': '风铃草', 'text': '进入直播间'}),
+        ('gift', '2030-01-01T00:00:06Z', {'_record_id': 22, 'author': '神秘人', 'sender_hidden': True, 'text': '赠送 小心心 ×1'}),
+    ]
+    config = {'workspace': str(tmp_path), 'database': str(database), 'room_id': '900002',
+              'workflow_key': 'full_ev', 'start_utc': '2030-01-01T00:00:00Z'}
+    monkeypatch.setattr(module, 'source_at_cutoff', lambda cfg: ({}, 1893459000, {'segments': segments, 'items': items}))
+
+    plan = module.prepare(config)
+    shard = plan['shards'][0]
+    win = json.loads(Path(shard['input']).read_text())['windows'][0]
+
+    # 空 quote 必须拒绝（即使 entry.text=='' 或匿名 gift.name==''）。
+    for bad_id in ('e:21', 'e:22'):
+        Path(shard['result']).write_text(json.dumps({
+            'plan_id': plan['id'],
+            'reviews': [{**win, 'corrected_text': '欢迎风铃草来到直播间。', 'confidence': 'high',
+                         'reason': '测试空引文', 'evidence': [{'id': bad_id, 'quote': ''}]}],
+        }, ensure_ascii=False))
+        with pytest.raises(ValueError, match='真实弹幕或事件'):
+            module.finish(config)
+
+    # 合法引用 e:21 昵称通过。
+    Path(shard['result']).write_text(json.dumps({
+        'plan_id': plan['id'],
+        'reviews': [{**win, 'corrected_text': '欢迎风铃草来到直播间。', 'confidence': 'high',
+                     'reason': '同窗进房昵称', 'evidence': [{'id': 'e:21', 'quote': '风铃草'}]}],
+    }, ensure_ascii=False))
+    assert module.finish(config)['rows'] == 1
+
+

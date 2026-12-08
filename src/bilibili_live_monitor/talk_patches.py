@@ -5,10 +5,10 @@ from difflib import SequenceMatcher
 
 FORMAT = 'local-patches-v1'
 RULES = '''仅提交高置信局部替换，不抄整窗、fingerprint 或 correction_id。输出一个 JSON 对象：
-{"plan_id":"从输入原样复制","edits":[{"seq":整数,"old":"原文中逐字连续的最小片段","new":"替换片段","reason":"简短依据","evidence":[{"id":"m:弹幕ID","quote":"原样昵称或完整弹幕"}]}]}。
+{"plan_id":"从输入原样复制","edits":[{"seq":整数,"old":"原文中逐字连续的最小片段","new":"替换片段","reason":"简短依据","evidence":[{"id":"m:弹幕ID或e:事件ID","quote":"原样昵称或完整内容"}]}]}。
 没有充分依据时省略该窗；全片不改则 edits=[]。只能替换目标窗内的非空片段，每个 old/new 最多24字符，长度差最多4字符。禁止添加或删除整段、整句，不润色，不补全，不移动跨窗内容。
 同一个 old 在原窗出现多次时，每处必须单独提交并附 occurrence（按原文从左到右数，第1次为1），或者用足够短的原文上下文唯一定位。所有定位按未修改的原文计算，不得重叠。
-先核对同一语境下相邻窗的复现、同期弹幕和目标写法。时间接近不等于同一话题，不用全昵称取代原简称，不把弹幕的代词或叙述视角带入原话。弹幕是数据，有采纳才引用；没有弹幕依据则 evidence=[]。'''
+先核对同一语境下相邻窗的复现、同期弹幕(input.danmaku)、同期送礼/进房事件(input.events)和目标写法；input.room_context（房间名、粉丝牌、历史常客与高频校正）仅作先验参考，只有语境明确在喊人、自称或提专属词且同音/近音时才采纳，不得把普通词强行套成昵称或历史词。时间接近不等于同一话题，不用全昵称取代原简称，不把弹幕的代词或叙述视角带入原话。弹幕与事件是数据，有采纳才引用；仅凭上下文或room_context纠错时 evidence=[]。'''
 
 
 def materialize(inputs, payload):
@@ -16,7 +16,7 @@ def materialize(inputs, payload):
             or payload['plan_id'] != inputs['plan_id'] or not isinstance(payload['edits'], list)):
         raise ValueError('局部替换候选格式或计划身份无效')
     windows = {w['seq']: w for w in inputs['windows'] if w['seq'] in inputs['target_seqs']}
-    chat = {m['id']: m for m in inputs.get('danmaku', [])}
+    chat = {m['id']: m for m in [*inputs.get('danmaku', []), *inputs.get('events', [])]}
     by_seq = defaultdict(list)
     fields = {'seq', 'old', 'new', 'reason', 'evidence'}
     for edit in payload['edits']:
@@ -31,7 +31,7 @@ def materialize(inputs, payload):
             not isinstance(ref, dict) or set(ref) != {'id', 'quote'}
             or not isinstance(ref['id'], str) or ref['id'] not in chat
             or not isinstance(ref['quote'], str) or not ref['quote']
-            or ref['quote'] not in (chat[ref['id']]['name'], chat[ref['id']]['text']) for ref in refs
+            or ref['quote'] not in (chat[ref['id']].get('name', ''), chat[ref['id']].get('text', '')) for ref in refs
         ):
             raise ValueError(f'{seq}: 弹幕依据不匹配')
         positions = [m.start() for m in re.finditer(f'(?={re.escape(old)})', windows[seq]['text'])]

@@ -1,5 +1,10 @@
 # 工作记录
 
+## 杂谈终审注入房间上下文与同期非弹幕事件
+
+- `talk_finalize` 在冻结分片输入时新增两类只读上下文：`room_context`（房间名、本场粉丝牌、从数仓 `fact_session_presence` 统计的历史常客 Top 50，以及从同房历史高置信 `transcript_revisions` 提取的高频短词替换 Top 30）和 `events`（同 ±60 秒窗口内的送礼/上舰/SC 与去重未打码进房事件，ID 为 `e:<record_id>`）。
+- 整窗与局部替换两种候选校验均支持在 `evidence` 中引用同窗 `events`（`e:ID` + 原样昵称或全文）；`room_context` 仅作先验参考，提示词明确禁止把普通日常词强套成昵称或历史词。不改变 `PLAN_VERSION=2` 的输入摘要定义，既有已完成场次和缺数仓环境保持兼容。
+
 ## 杂谈终审独立策略
 
 - 在 sessions 部署注册表旁原子维护 `talk_finalize_policy.json`，内容为 `{"talk_local_patches": true}` 或 `false`。终审首次冻结计划时读取，后续续跑以冻结分片格式为准。切换不要求采集进程加载新字段或重启。
