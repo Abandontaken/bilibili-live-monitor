@@ -63,6 +63,8 @@ def drain(config, state, session, now, *, key='final_cleanup', children=True):
 
 
 def supervise_talk(config, state, session, root, now):
+    if config.get('final_subagent') != AGY_BACKEND:
+        return supervise(config, state, session, root, now)
     with (Path(root) / 'wake.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         return supervise(config, state, session, root, now)
