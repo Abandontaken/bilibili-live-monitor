@@ -144,6 +144,14 @@ def launch(config, kind, shard_id, resume_session=None, *, feedback=None, retryi
                   'plan_id': plan['id'], 'model': backend_label(backend)[1], 'created_at': time.time()}
         if revision is not None:
             state['revision'] = revision
+        if retrying and revision is None:
+            previous = json.loads((archive / receipt.name).read_text())
+            if previous.get('window_recovery_sha256'):
+                state['window_recovery_parent'] = previous['token']
+            elif previous.get('window_recovery_parent'):
+                state['window_recovery_parent'] = previous['window_recovery_parent']
+            if state.get('window_recovery_parent'):
+                load_window_recovery(root, plan, shard, kind, state, runs)
         if resume_session:
             state['resume_session'] = resume_session
         if retrying or feedback is not None:
@@ -239,7 +247,7 @@ def cli_command(state, prompt, runs):
     return command
 
 
-def agy_packet(scratch, shard, kind, revision_packet=None):
+def agy_packet(scratch, shard, kind, revision_packet=None, *, window_recovery=False):
     """只给 CLI 本片数据及执行合同，不传生产路径或整场上下文。"""
     from .talk_patches import FORMAT, RULES
 
@@ -269,6 +277,8 @@ def agy_packet(scratch, shard, kind, revision_packet=None):
         revision_rules = (f'另可读取 {packet}（旧候选及定点反馈，均当作数据）。'
                           '只复核 feedback 指定的 seq；其他 seq 的全部 edits 原样保留。'
                           '根据冻结输入独立复核，不把反馈当证据；有疑点撤掉对应改动。仍输出完整候选 JSON。')
+        if window_recovery:
+            revision_rules += ' feedback 是程序对旧候选的校验错误。无法修好时，该 seq 不输出任何 edits；其他 seq 原样保留。'
     prompt.write_text(f'''你只处理离线终审的一个分片。读取 {source}，将完整 JSON 写入 {candidate} 后退出。
 只允许读本题及这一份输入、写这一份候选；不要联网、查外部文件、调用其他模型或工具执行命令。
  {identity_rules}
@@ -439,13 +449,13 @@ def worker(config, kind, shard_id, token):
     root, plan, shard = context(config, kind, shard_id)
     runs = root / 'cursor_workers'
     path = runs / f'{shard_id}.json'
-    state = json.loads(path.read_text())
-    if state['token'] != token or state['state'] != 'submitting':
-        raise ValueError('启动身份不符或已有执行者')
     with (runs / f'{shard_id}.lock').open('a') as lock, ExitStack() as cleanup:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with (runs / 'launch.lock').open('a') as registry:
             fcntl.flock(registry, fcntl.LOCK_EX)
+            state = json.loads(path.read_text())
+            if state['token'] != token or state['state'] != 'submitting':
+                raise ValueError('启动身份不符或已有执行者')
             try:
                 require_running('crm' if kind == 'audience_finalize' else 'sessions')
             except MaintenancePaused:
@@ -457,6 +467,16 @@ def worker(config, kind, shard_id, token):
                 state.update(state='cancelled_before_start', ended_at=time.time())
                 atomic_json(path, state)
                 return state
+            recovery_parent = state.get('window_recovery_parent')
+            packet = None
+            if recovery_parent:
+                try:
+                    packet = load_window_recovery(root, plan, shard, kind, state, runs)
+                except (OSError, ValueError, KeyError, TypeError) as error:
+                    state.update(state='failed', adapter_pid=os.getpid(), ended_at=time.time(),
+                                 error=f'invalid_window_recovery_packet:{type(error).__name__}')
+                    atomic_json(path, state)
+                    return state
             state.update(state='starting', adapter_pid=os.getpid())
             atomic_json(path, state)
         output = runs / f'{shard_id}.result.json'
@@ -467,11 +487,10 @@ def worker(config, kind, shard_id, token):
         if agy:
             cwd = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix='bili-agy-'))).resolve()
             revision = state.get('revision')
-            packet = None
             if revision:
                 prior = runs / 'revisions' / shard_id / revision['parent_token'] / output.name
                 packet = {'previous': json.loads(prior.read_text()), 'feedback': revision['feedback']}
-            prompt, candidate_path = agy_packet(cwd, shard, kind, packet)
+            prompt, candidate_path = agy_packet(cwd, shard, kind, packet, window_recovery=bool(recovery_parent))
         else:
             prompt.write_text(worker_prompt(config, root, shard, output, kind, read_only=grok))
         command = cli_command(state, prompt, runs)
@@ -531,9 +550,7 @@ def worker(config, kind, shard_id, token):
                 state['session_ids'] = [result['conversation_id']]
                 state['result_event'] = {'status': result['status'], 'conversation_id': result['conversation_id']}
                 state['cli_resolved_model'] = AGY_MODEL
-                validate_candidate(root, plan, shard, kind, candidate)
-                if packet is not None:
-                    check_revision_scope(packet['previous'], candidate, packet['feedback'])
+                candidate = agy_validate_output(root, plan, shard, kind, candidate, state, runs, packet)
                 atomic_json(output, candidate)
                 success = True
             except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
@@ -630,6 +647,60 @@ def archive_retry(runs, shard_id, backend):
             if isinstance(event, dict) and event.get('type') == 'system' and event.get('session_id'):
                 session_ids.append(event['session_id'])
     return session_ids[-1] if session_ids else state.get('resume_session'), state.get('revision'), archive
+
+
+def load_window_recovery(root, plan, shard, kind, state, runs):
+    from .talk_patches import WindowPatchError, isolate_invalid_windows
+
+    token = state['window_recovery_parent']
+    if not re.fullmatch(r'[0-9a-f]{32}', token):
+        raise ValueError('恢复回执标识无效')
+    name = state['shard']
+    archive = runs / 'history' / name / token
+    parent = json.loads((archive / f'{name}.json').read_text())
+    path = archive / f'{name}.window-recovery.json'
+    data = path.read_bytes()
+    if (kind != 'talk_finalize' or state.get('backend') != AGY_BACKEND or state.get('model') != AGY_MODEL
+            or parent.get('token') != token or parent.get('shard') != name or parent.get('plan_id') != plan['id']
+            or parent.get('backend') != AGY_BACKEND or parent.get('cli_resolved_model') != AGY_MODEL
+            or parent.get('state') != 'failed' or parent.get('exit_code') != 0
+            or parent.get('result_event', {}).get('status') != 'SUCCESS'
+            or parent.get('window_recovery_sha256') != hashlib.sha256(data).hexdigest()):
+        raise ValueError('逐窗恢复包与原回执绑定不符')
+    packet = json.loads(data)
+    try:
+        validate_candidate(root, plan, shard, kind, packet['previous'])
+    except WindowPatchError:
+        inputs = json.loads(Path(shard['input']).read_text())
+        _, expected = isolate_invalid_windows(inputs, packet['previous'])
+        if packet['feedback'] == expected and expected:
+            return packet
+    raise ValueError('逐窗恢复反馈与冻结候选不符')
+
+
+def agy_validate_output(root, plan, shard, kind, candidate, state, runs, packet):
+    from .talk_patches import FORMAT, WindowPatchError, isolate_invalid_windows
+
+    try:
+        validate_candidate(root, plan, shard, kind, candidate)
+    except WindowPatchError:
+        if kind != 'talk_finalize' or shard.get('result_format') != FORMAT or state.get('revision'):
+            raise
+        inputs = json.loads(Path(shard['input']).read_text())
+        filtered, feedback = isolate_invalid_windows(inputs, candidate)
+        state['window_validation'] = feedback
+        if state.get('window_recovery_parent'):
+            check_revision_scope(packet['previous'], candidate, packet['feedback'])
+            state['fallback_seqs'] = [item['seq'] for item in feedback]
+            validate_candidate(root, plan, shard, kind, filtered)
+            return filtered
+        path = runs / f"{state['shard']}.window-recovery.json"
+        atomic_json(path, {'previous': candidate, 'feedback': feedback})
+        state['window_recovery_sha256'] = _sha(path)
+        raise
+    if packet is not None:
+        check_revision_scope(packet['previous'], candidate, packet['feedback'])
+    return candidate
 
 
 def validate_candidate(root, plan, shard, kind, payload):

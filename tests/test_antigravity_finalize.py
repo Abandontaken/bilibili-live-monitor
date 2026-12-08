@@ -1,9 +1,12 @@
 import json
+from types import SimpleNamespace
 
 import pytest
 
 from bilibili_live_monitor import cursor_finalize as cli
 from bilibili_live_monitor import final_model_route as route
+from bilibili_live_monitor.talk_finalize import digest
+from bilibili_live_monitor.talk_patches import FORMAT, WindowPatchError, materialize
 
 
 def test_antigravity_packet_and_fixed_one_shot_command(tmp_path):
@@ -61,3 +64,100 @@ def test_antigravity_preflight_requires_pinned_model_in_account(monkeypatch, tmp
     assert route.preflight({}, 'p/m', cli.AGY_BACKEND, False, tmp_path)['ok']
     monkeypatch.setattr(route, 'command_ok', lambda *args: (False, 'missing model'))
     assert not route.preflight({}, 'p/m', cli.AGY_BACKEND, False, tmp_path)['ok']
+
+
+@pytest.fixture
+def patch_attempt(tmp_path):
+    inputs = {'plan_id': 'frozen', 'target_seqs': [1, 2], 'windows': [
+        {'seq': 1, 'text': 'Hello.', 'fingerprint': 'a'},
+        {'seq': 2, 'text': '欢迎来到直拨间。', 'fingerprint': 'b'},
+    ]}
+    source = tmp_path / 'input.json'
+    source.write_text(json.dumps(inputs))
+    shard = {'input': str(source), 'input_sha256': digest(inputs), 'result_format': FORMAT}
+    edits = [dict(seq=seq, old=old, new=new, reason='同音', evidence=[]) for seq, old, new in
+             [(1, 'Hello', '哈啰'), (2, '拨', '播')]]
+    return inputs, shard, {'plan_id': 'frozen', 'edits': edits}
+
+
+def test_antigravity_recovery_keeps_good_windows_and_falls_back_only_on_confirmed_failure(tmp_path, patch_attempt):
+    inputs, shard, candidate = patch_attempt
+    state = {'shard': '000'}
+
+    def validate(output, packet):
+        return cli.agy_validate_output(tmp_path, {'id': 'frozen'}, shard, 'talk_finalize', output, state, tmp_path, packet)
+    with pytest.raises(WindowPatchError, match='整窗相似度'):
+        validate(candidate, None)
+    packet = json.loads((tmp_path / '000.window-recovery.json').read_text())
+    assert packet['previous'] == candidate and packet['feedback'][0]['seq'] == 1
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    prompt, _ = cli.agy_packet(scratch, shard, 'talk_finalize', packet, window_recovery=True)
+    assert '0.6' in prompt.read_text() and '校验错误' in prompt.read_text()
+    assert json.loads((scratch / 'revision.json').read_text()) == packet
+    state['window_recovery_parent'] = 'old'
+    with pytest.raises(ValueError, match='反馈范围之外'):
+        validate({**candidate, 'edits': [candidate['edits'][0]]}, packet)
+    filtered = validate(candidate, packet)
+    assert state['fallback_seqs'] == [1] and filtered['edits'] == [candidate['edits'][1]]
+    assert [row['corrected_text'] for row in materialize(inputs, filtered)['reviews']] == ['Hello.', '欢迎来到直播间。']
+
+
+def test_antigravity_recovery_rejects_wrong_target_even_when_an_earlier_window_is_bad(tmp_path, patch_attempt):
+    _, shard, candidate = patch_attempt
+    candidate['edits'].append({'seq': 3})
+    with pytest.raises(ValueError, match='目标窗口'):
+        cli.agy_validate_output(tmp_path, {'id': 'frozen'}, shard, 'talk_finalize', candidate,
+                                {'shard': '000'}, tmp_path, None)
+    assert not (tmp_path / '000.window-recovery.json').exists()
+
+
+@pytest.mark.parametrize('second', ['fallback', 'missing_archive', 'cli_error'])
+def test_antigravity_window_recovery_dispatch_and_accept(tmp_path, monkeypatch, patch_attempt, second):
+    from bilibili_live_monitor import deployment, session_budget
+
+    _, shard, candidate = patch_attempt
+    shard['result'] = str(tmp_path / '000.result.json')
+    plan = {'id': 'frozen'}
+    config = {'_config_path': 'unused'}
+    kind, name = 'talk_finalize', '000'
+    monkeypatch.setattr(cli, 'context', lambda *args: (tmp_path, plan, shard))
+    monkeypatch.setattr(cli, 'shard_backend', lambda *args: cli.AGY_BACKEND)
+    monkeypatch.setattr(cli, 'post', lambda *args: {'pid': 43210, 'diagnose_on_failure': False})
+    monkeypatch.setattr(cli, 'stop_group', lambda proc: None)
+    monkeypatch.setattr(cli, 'group_exists', lambda pgid: False)
+    monkeypatch.setattr(deployment, 'require_running', lambda *args: None)
+    monkeypatch.setattr(session_budget, 'check_budget', lambda *args, **kwargs: None)
+    runs = tmp_path / 'cursor_workers'
+    calls = []
+
+    def run(argv, *, cwd, stdout, **kwargs):
+        calls.append(cwd)
+        if len(calls) == 2:
+            packet = json.loads((cwd / 'revision.json').read_text())
+            assert packet['previous'] == candidate
+            assert packet['feedback'][0]['seq'] == 1
+        (cwd / 'candidate.json').write_text(json.dumps(candidate))
+        (runs / '000.events.log').write_text(f'I model_resolver.go:107] Resolving model {cli.AGY_MODEL}\n')
+        stdout.write(b'{"status":"SUCCESS","conversation_id":"mock-session"}')
+        return SimpleNamespace(pid=43211, wait=lambda **kwargs: 3 if len(calls) == 2 and second == 'cli_error' else 0)
+
+    monkeypatch.setattr(cli.subprocess, 'Popen', run)
+    first = cli.launch(config, kind, name)
+    assert cli.worker(config, kind, name, first['token'])['state'] == 'failed'
+    resumed = cli.retry(config, kind, name)
+    assert resumed['window_recovery_parent'] == first['token']
+    with pytest.raises(ValueError, match='启动身份不符'):
+        cli.worker(config, kind, name, first['token'])
+    if second == 'missing_archive':
+        (runs / 'history' / name / first['token'] / '000.window-recovery.json').unlink()
+    state = cli.worker(config, kind, name, resumed['token'])
+    if second == 'fallback':
+        assert state['state'] == 'awaiting_coordinator_review' and state['fallback_seqs'] == [1]
+        assert cli.accept(config, kind, name)['state'] == 'accepted'
+        assert json.loads((tmp_path / '000.result.json').read_text())['edits'] == [candidate['edits'][1]]
+    else:
+        assert state['state'] == 'failed' and 'fallback_seqs' not in state
+        assert not (runs / '000.result.json').exists()
+        if second == 'missing_archive':
+            assert state['error'].startswith('invalid_window_recovery_packet:') and len(calls) == 1
