@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from pathlib import Path
 
 import pytest
 from test_warehouse import (
@@ -171,6 +172,71 @@ def test_parallel_workers_match_serial_and_precreate_key(archive):
     assert (cache / 'key.json').is_file()
     assert run(workers=2)['counts']['fresh'] == 1
     assert run()['counts']['fresh'] == 1
+
+
+def test_same_worker_reuses_reader_and_freshness(archive, monkeypatch):
+    source, warehouse, page, cache, _run = archive
+    other = _create_completed_session(page.parent, 'synthetic-b', source, '123', START, START + 120)
+    constructed = {'run': 0, 'fresh': 0, 'dict': 0}
+    warehouse_opens = 0
+    orig_run, orig_fresh, orig_dict = bf._ReadRun.__init__, freshness.Freshness.__init__, bf._read_identity_dictionary
+    orig_open = bf.open_readonly_sqlite
+
+    def wrap_run(self, *args, **kwargs):
+        constructed['run'] += 1
+        return orig_run(self, *args, **kwargs)
+
+    def wrap_fresh(self, *args, **kwargs):
+        constructed['fresh'] += 1
+        return orig_fresh(self, *args, **kwargs)
+
+    def wrap_dict(*args, **kwargs):
+        constructed['dict'] += 1
+        return orig_dict(*args, **kwargs)
+
+    def wrap_open(path):
+        nonlocal warehouse_opens
+        if Path(path).resolve() == warehouse.resolve():
+            warehouse_opens += 1
+        return orig_open(path)
+
+    monkeypatch.setattr(bf._ReadRun, '__init__', wrap_run)
+    monkeypatch.setattr(freshness.Freshness, '__init__', wrap_fresh)
+    monkeypatch.setattr(bf, '_read_identity_dictionary', wrap_dict)
+    monkeypatch.setattr(bf, 'open_readonly_sqlite', wrap_open)
+    try:
+        bf._pool_init(str(warehouse), str(cache))
+        assert constructed == {'run': 1, 'fresh': 1, 'dict': 1}
+        assert warehouse_opens == 1
+        run, receipt = bf._POOL['run'], bf._POOL['freshness']
+        dictionary = bf._identity_dictionary(run)
+        _, maps, linked = run.reader(run.warehouse_path)
+        assert dictionary[1] is maps[1] is run.maps[1]
+        assert dictionary[3] is linked[3]
+        assert dictionary[1] is not linked[1]
+        assert constructed == {'run': 1, 'fresh': 1, 'dict': 1}
+        assert warehouse_opens == 1
+        for entry in (page, other):
+            assert bf._run_session_task(('local', str(entry), None, True))['status'] == 'updated'
+        assert bf._POOL['run'] is run and bf._POOL['freshness'] is receipt
+        assert constructed == {'run': 1, 'fresh': 1, 'dict': 1}
+        assert warehouse_opens == 1
+        for entry in (page, other):
+            assert bf._run_session_task(('local', str(entry), None, False))['status'] == 'fresh'
+        assert constructed == {'run': 1, 'fresh': 1, 'dict': 1}
+        index_ids = {id(item) for item in receipt.indexes.values()}
+        assert index_ids
+        for entry in (page, other):
+            assert bf._run_session_task(('local', str(entry), None, False))['status'] == 'fresh'
+        assert {id(item) for item in receipt.indexes.values()} == index_ids
+        assert constructed == {'run': 1, 'fresh': 1, 'dict': 1}
+        assert warehouse_opens == 1
+        wh = run.wh
+        bf._POOL['finalizer']()
+        with pytest.raises(sqlite3.ProgrammingError):
+            wh.execute('SELECT 1')
+    finally:
+        bf._release_pool()
 
 
 def test_blind_box_assignment_add_change_and_remove(tmp_path):

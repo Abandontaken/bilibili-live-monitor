@@ -917,36 +917,56 @@ def _session_mode(entry):
 _POOL: dict[str, Any] = {}
 
 
+def _identity_dictionary(run):
+    """与串行远程路径同源：原始 md5，另附 crc，不用小写副本。"""
+    _, maps, linked = run.reader(run.warehouse_path)
+    return (*maps, linked[3])
+
+
+def _release_pool():
+    finalizer = _POOL.pop('finalizer', None)
+    stack = _POOL.pop('stack', None)
+    _POOL.clear()
+    if finalizer is not None:
+        finalizer.cancel()
+    if stack is not None:
+        stack.close()
+
+
 def _pool_init(warehouse, freshness_dir):
-    _POOL['warehouse'] = Path(warehouse)
-    _POOL['freshness_dir'] = Path(freshness_dir) if freshness_dir else None
-    # 每个 worker 只在启动时加载一次身份字典，任务间共享。
-    with closing(open_readonly_sqlite(_POOL['warehouse'])) as wh:
-        wh.execute('BEGIN')
-        _POOL['names'], _POOL['md5'], _POOL['faces'], _POOL['crc'] = _read_identity_dictionary(wh)
+    from multiprocessing.util import Finalize
+
+    _release_pool()
+    stack = ExitStack()
+    finalizer = Finalize(stack, stack.close, exitpriority=10)
+    warehouse_path = Path(warehouse)
+    freshness_path = Path(freshness_dir) if freshness_dir else None
+    run = _ReadRun(stack, warehouse_path)
+    fresh = Freshness(freshness_path, warehouse_path) if freshness_path is not None else None
+    _POOL.update(stack=stack, finalizer=finalizer, warehouse=warehouse_path, freshness_dir=freshness_path,
+                 run=run, freshness=fresh)
 
 
 def _run_session_task(task):
-    """并行 worker 入口：每任务独立构建读取器与收据环境；异常原样上抛以终止整轮。"""
+    """并行 worker 入口：复用进程内只读取器与收据环境；异常原样上抛以终止整轮。"""
     mode, entry_str, raw_target, execute = task
     entry = Path(entry_str)
     started = time.monotonic()
-    with ExitStack() as stack:
-        run = _ReadRun(stack, _POOL['warehouse'])
-        freshness = Freshness(_POOL['freshness_dir'], _POOL['warehouse']) if _POOL['freshness_dir'] else None
-        if mode == 'local':
-            outcome = _process_single_session(entry, run, execute=execute, freshness=freshness)
-        else:
-            from .warehouse_remote_backfill import _session as remote_session
+    run = _POOL['run']
+    freshness = _POOL['freshness']
+    if mode == 'local':
+        outcome = _process_single_session(entry, run, execute=execute, freshness=freshness)
+    else:
+        from .warehouse_remote_backfill import _session as remote_session
 
-            def dictionary():
-                return _POOL['names'], _POOL['md5'], _POOL['faces'], _POOL['crc']
+        def dictionary():
+            return _identity_dictionary(run)
 
-            try:
-                status = remote_session(entry, _POOL['warehouse'], dictionary, execute, raw_target)
-                outcome = {'status': status}
-            except Exception as exc:  # noqa: BLE001
-                outcome = {'status': 'remote_failed', 'error': f'{type(exc).__name__}: {exc}'}
+        try:
+            status = remote_session(entry, run.warehouse_path, dictionary, execute, raw_target)
+            outcome = {'status': status}
+        except Exception as exc:  # noqa: BLE001
+            outcome = {'status': 'remote_failed', 'error': f'{type(exc).__name__}: {exc}'}
     outcome = dict(outcome)
     outcome['seconds'] = round(time.monotonic() - started, 3)
     return outcome
@@ -1067,8 +1087,7 @@ def _backfill_pages(run, roots, started, execute, freshness, checkpoint, budget_
             from .warehouse_remote_backfill import _session as remote_session
 
             def dictionary():
-                _, maps, linked = run.reader(run.warehouse_path)
-                return (*maps, linked[3])
+                return _identity_dictionary(run)
 
             try:
                 status = remote_session(entry, run.warehouse_path, dictionary, execute, raw_target)
@@ -1086,12 +1105,14 @@ def _backfill_pages(run, roots, started, execute, freshness, checkpoint, budget_
             absorb(outcome, entry, local=mode[0] == 'local')
             note_completion(index)
     else:
+        import multiprocessing
         from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 
         if execute and freshness is not None:
             freshness.ensure_key()
         cursor = 0
-        with ProcessPoolExecutor(max_workers=workers, initializer=_pool_init,
+        with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context('spawn'),
+                                 initializer=_pool_init,
                                  initargs=(str(run.warehouse_path),
                                            str(freshness.directory) if freshness is not None else None)) as pool:
             futures: dict[Any, int] = {}

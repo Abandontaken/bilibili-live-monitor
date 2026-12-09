@@ -1,5 +1,10 @@
 # 工作记录
 
+## 回填 worker 复用只读缓存
+
+- 并行 worker 启动时构建一次 `_ReadRun` 与 `Freshness`，同一进程内的后续场次复用只读连接和收据 HMAC 索引。远程字典从该 reader 取原始 md5 与 crc，与串行路径相同。SQLite 连接只在 worker 进程内打开，不进入任务参数；进程退出时由 `ExitStack` 与 `multiprocessing.util.Finalize` 关闭。进程启动固定为 spawn，避免继承父进程已打开的连接。每场写入锁和串行路径不变。
+- 验证：`pytest -q tests/test_warehouse_backfill_freshness.py` 7 项通过，`ruff check src/bilibili_live_monitor/warehouse_backfill.py tests/test_warehouse_backfill_freshness.py` 通过。
+
 ## Antigravity 音乐分片派发
 
 - 音乐分片的隔离副本按弹幕 ID 恢复原事件显示昵称；本地解析的账号名仍供总协调核对，不写回冻结输入。配置了本地歌词库时，分片按需查歌词并报告来源，登记仍由总协调执行。杂谈分片合同沿用原规则。
