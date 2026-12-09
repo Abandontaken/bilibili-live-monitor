@@ -7,7 +7,7 @@ name = "bilibili-live-monitor"
 version = "0.1.0"
 description = "B站多直播间静音实时转写看板"
 requires-python = ">=3.12"
-dependencies = ["fastapi>=0.115", "uvicorn>=0.30", "playwright>=1.50", "python-dotenv>=1.0", "numpy>=2.0", "brotli>=1.1", "protobuf>=5.29,<8", "httpx>=0.27", "pypinyin>=0.53", "psutil>=6", "pillow>=11"]
+dependencies = ["fastapi>=0.115", "uvicorn>=0.30", "playwright>=1.50", "python-dotenv>=1.0", "numpy>=2.0", "brotli>=1.1", "protobuf>=5.29,<8", "httpx>=0.27", "pypinyin>=0.53", "psutil>=6", "pillow>=11", "orjson>=3.10"]
 
 [project.optional-dependencies]
 # FastAPI 0.165.1 still calls get_logger with the pre-1.46 argument signature.
@@ -19,6 +19,7 @@ bili-live = "bilibili_live_monitor.__main__:main"
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+pythonpath = ["src", "."]
 
 [tool.ruff]
 line-length = 110

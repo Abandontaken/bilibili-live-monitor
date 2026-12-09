@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from pathlib import Path
 
 import pytest
 from test_warehouse import (
@@ -66,7 +67,8 @@ def test_repeatable_dry_run_and_exact_invalidation(archive, monkeypatch):
         pytest.fail('fresh page decoded its source or recomputed its summaries')
 
     with monkeypatch.context() as m:
-        m.setattr(bf._SummaryInput, 'source', no_recompute)
+        # warm 路径只做字节哈希指纹；任何 json 解码或汇总重算都算失效。
+        m.setattr(bf, 'json_loads', no_recompute)
         m.setattr(bf, '_recompute_summaries', no_recompute)
         for _ in range(2):
             warm = run()
@@ -119,8 +121,12 @@ def test_failed_verify_and_corrupt_receipt_never_skip(archive, monkeypatch):
     assert record.read_text() == '{'
 
 
-def test_linked_legacy_crc_matches_full_source_and_invalidates(archive):
-    source, warehouse, page, _, run = archive
+@pytest.mark.parametrize('cache_evidence', [False, True])
+def test_linked_legacy_crc_matches_full_source_and_invalidates(archive, monkeypatch, cache_evidence):
+    source, warehouse, page, cache, run = archive
+    if cache_evidence:
+        (cache / 'evidence-v1').mkdir(mode=0o700)
+        monkeypatch.setattr(bf, '_EVIDENCE_MIN_RAW', 0)
     config_path = page / 'config.json'
     config = json.loads(config_path.read_text())
     config['warehouse_database'] = str(warehouse)
@@ -136,6 +142,13 @@ def test_linked_legacy_crc_matches_full_source_and_invalidates(archive):
     assert run(execute=True)['counts']['updated'] == 1
     assert run()['counts']['fresh'] == 1
     _insert_identity(warehouse, 1234, '1' * 32, crc, '甲')  # 缺失 -> 已知
+    if cache_evidence:
+        slot, = (cache / 'evidence-v1').glob('*.cache')
+        before = slot.read_bytes()
+        with monkeypatch.context() as m:
+            m.setattr(bf, 'json_loads', lambda *_: pytest.fail('命中证据缓存后应跳过原报文解码'))
+            assert run()['counts']['unchanged'] == 1
+        assert slot.read_bytes() == before  # dry-run 保持只读
     assert run(execute=True)['counts']['unchanged'] == 1
     _insert_identity(warehouse, 1235, '2' * 32, crc, '乙')  # 唯一 -> 歧义
     assert run(execute=True)['counts']['unchanged'] == 1
@@ -147,6 +160,8 @@ def test_linked_legacy_crc_matches_full_source_and_invalidates(archive):
         # linked 模式先叠加再裁剪；故后续同房证据也必须参与失效。
         _insert_timeline_gift(db, '123', START + 200, author='未来', event_id='later', sender_uid='1234')
     assert run(execute=True)['counts']['unchanged'] == 1
+    if cache_evidence:
+        assert slot.read_bytes() != before  # 同房后续证据改变完整指纹，重建而非复用旧索引
     from bilibili_live_monitor.live_share_control import source_at_cutoff
     from bilibili_live_monitor.warehouse import open_readonly_sqlite
 
@@ -154,13 +169,87 @@ def test_linked_legacy_crc_matches_full_source_and_invalidates(archive):
     with sqlite3.connect(warehouse) as db:
         names, md5, faces, _ = bf._read_identity_dictionary(db)
     with open_readonly_sqlite(source) as db:
-        projected = bf._SummaryInput(db, config, cutoff, True).source()
+        projected = bf._SummaryInput(db, config, cutoff, True).fingerprint_and_source()[1]
     projected, _ = bf.overlay_session_identities_from_warehouse(projected, warehouse)
     projected = bf.scope_source(projected, config['start_utc'], cutoff)
     snapshot = json.loads((page / 'public/snapshot.json').read_text())
     expected, _ = bf.overlay_session_gift_identities(full, names, md5, faces)
     actual, _ = bf.overlay_session_gift_identities(projected, names, md5, faces)
     assert bf._recompute_summaries(snapshot, expected, cutoff) == bf._recompute_summaries(snapshot, actual, cutoff)
+
+
+def test_parallel_workers_match_serial_and_precreate_key(archive):
+    source, warehouse, page, cache, run = archive
+    assert run(execute=True, workers=2)['counts']['updated'] == 1
+    # 父进程必须在派生 worker 前写好 key.json，避免并发竞争。
+    assert (cache / 'key.json').is_file()
+    assert run(workers=2)['counts']['fresh'] == 1
+    assert run()['counts']['fresh'] == 1
+
+
+def test_same_worker_reuses_reader_and_freshness(archive, monkeypatch):
+    source, warehouse, page, cache, _run = archive
+    other = _create_completed_session(page.parent, 'synthetic-b', source, '123', START, START + 120)
+    constructed = {'run': 0, 'fresh': 0, 'dict': 0}
+    warehouse_opens = 0
+    orig_run, orig_fresh, orig_dict = bf._ReadRun.__init__, freshness.Freshness.__init__, bf._read_identity_dictionary
+    orig_open = bf.open_readonly_sqlite
+
+    def wrap_run(self, *args, **kwargs):
+        constructed['run'] += 1
+        return orig_run(self, *args, **kwargs)
+
+    def wrap_fresh(self, *args, **kwargs):
+        constructed['fresh'] += 1
+        return orig_fresh(self, *args, **kwargs)
+
+    def wrap_dict(*args, **kwargs):
+        constructed['dict'] += 1
+        return orig_dict(*args, **kwargs)
+
+    def wrap_open(path):
+        nonlocal warehouse_opens
+        if Path(path).resolve() == warehouse.resolve():
+            warehouse_opens += 1
+        return orig_open(path)
+
+    monkeypatch.setattr(bf._ReadRun, '__init__', wrap_run)
+    monkeypatch.setattr(freshness.Freshness, '__init__', wrap_fresh)
+    monkeypatch.setattr(bf, '_read_identity_dictionary', wrap_dict)
+    monkeypatch.setattr(bf, 'open_readonly_sqlite', wrap_open)
+    try:
+        bf._pool_init(str(warehouse), str(cache))
+        assert constructed == {'run': 1, 'fresh': 1, 'dict': 1}
+        assert warehouse_opens == 1
+        run, receipt = bf._POOL['run'], bf._POOL['freshness']
+        dictionary = bf._identity_dictionary(run)
+        _, maps, linked = run.reader(run.warehouse_path)
+        assert dictionary[1] is maps[1] is run.maps[1]
+        assert dictionary[3] is linked[3]
+        assert dictionary[1] is not linked[1]
+        assert constructed == {'run': 1, 'fresh': 1, 'dict': 1}
+        assert warehouse_opens == 1
+        for entry in (page, other):
+            assert bf._run_session_task(('local', str(entry), None, True))['status'] == 'updated'
+        assert bf._POOL['run'] is run and bf._POOL['freshness'] is receipt
+        assert constructed == {'run': 1, 'fresh': 1, 'dict': 1}
+        assert warehouse_opens == 1
+        for entry in (page, other):
+            assert bf._run_session_task(('local', str(entry), None, False))['status'] == 'fresh'
+        assert constructed == {'run': 1, 'fresh': 1, 'dict': 1}
+        index_ids = {id(item) for item in receipt.indexes.values()}
+        assert index_ids
+        for entry in (page, other):
+            assert bf._run_session_task(('local', str(entry), None, False))['status'] == 'fresh'
+        assert {id(item) for item in receipt.indexes.values()} == index_ids
+        assert constructed == {'run': 1, 'fresh': 1, 'dict': 1}
+        assert warehouse_opens == 1
+        wh = run.wh
+        bf._POOL['finalizer']()
+        with pytest.raises(sqlite3.ProgrammingError):
+            wh.execute('SELECT 1')
+    finally:
+        bf._release_pool()
 
 
 def test_blind_box_assignment_add_change_and_remove(tmp_path):

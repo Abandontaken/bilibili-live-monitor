@@ -1,9 +1,37 @@
 # 工作记录
 
+## 回填复用已提取的身份线索
+
+- 在 `--freshness-dir` 下预建私有目录 `evidence-v1`（0700）即可为大场次启用有界缓存。缓存保存已提取的线索和输入投影，不存最终 UID、归属或汇总；仍使用当轮字典和人工归属计算。校验范围包含完整输入指纹、冻结截点和发布版本；晚到证据改变指纹时按原规则重新提取，不裁短证据窗口。缓存失效、损坏或撞槽时回退到常规流程。
+- dry-run 可读已有缓存，不创建或更新缓存。每次仍要校验原始输入指纹；本轮没有实现证据表的增量更新。
+
+## 回填 worker 复用只读缓存
+
+- 并行 worker 启动时构建一次 `_ReadRun` 与 `Freshness`，同一进程内的后续场次复用只读连接和收据 HMAC 索引。远程字典从该 reader 取原始 md5 与 crc，与串行路径相同。SQLite 连接只在 worker 进程内打开，不进入任务参数；进程退出时由 `ExitStack` 与 `multiprocessing.util.Finalize` 关闭。进程启动固定为 spawn，避免继承父进程已打开的连接。每场写入锁和串行路径不变。
+- 验证：`pytest -q tests/test_warehouse_backfill_freshness.py` 7 项通过，`ruff check src/bilibili_live_monitor/warehouse_backfill.py tests/test_warehouse_backfill_freshness.py` 通过。
+
+## Antigravity 音乐分片派发
+
+- 音乐分片的隔离副本按弹幕 ID 恢复原事件显示昵称；本地解析的账号名仍供总协调核对，不写回冻结输入。配置了本地歌词库时，分片按需查歌词并报告来源，登记仍由总协调执行。杂谈分片合同沿用原规则。
+- 验证：`pytest -q tests/test_antigravity_finalize.py tests/test_talk_finalize.py`，32 项通过。
+
+## Antigravity 杂谈分片按窗恢复
+
+- 局部替换提示写明整窗相似度下限。候选通过 CLI 退出和身份检查后，程序记录可定位的逐窗校验错误；重试携带旧候选与反馈，未点名的窗口必须原样保留。定点重试仍未通过的窗口保留原文，其余替换照常接纳。错误计划、非目标窗口或无可靠候选仍整片阻断。
+
+## 空转写不创建杂谈终审会话
+
+- 杂谈收尾先校验并冻结本场转写，再创建 OpenCode 终审会话。静音等原因产生的空稿仍在场次状态记录「没有可精修的本场转写」，不留下只有标题的 AI 任务。
+
+## 杂谈终审双路回访
+
+- Antigravity 杂谈协调首轮与后台续接提示附带单场 `talk_wake schedule` 命令。它走 Launcher 的持久一次性调度，与后台巡检共享会话交接日志及场次锁；第三次后台提醒后仍可自行约回原会话，已完成或超出预算则停止。未知回执只对账，不盲目补发。
+
 ## Antigravity 杂谈终审与定点退修
 
 - Antigravity 分片负责语义终审，证据不足就保留原文。成功退出并提交候选后，OpenCode 直接调用 `accept`，不再追加内容复审；程序继续校验冻结输入、候选格式和引文，再由 `talk_finalize finish` 入库。
 - 已有具体疑点时，在接纳前对局部替换分片使用 `cursor_finalize revise --kind talk_finalize --config … --shard … --feedback-json '[{"seq":1,"reason":"引文与改动无关"}]'`。原尝试的日志、候选和回执归档，同模型在新隔离目录按反馈复核；最多两轮，非反馈窗口的修改必须原样保留。进程失败仍走 `retry`，接纳和入库仍沿用原入口。
+- 固定部署的旧场次若已耗尽重试，可用 `scripts/accept_talk_recovery.py` 接纳人工授权、独立执行的 Antigravity 恢复候选。入口默认只验证，显式 `--apply` 才登记；使用原场次部署的解释器、输入及校验器，对照实际模型日志，保留原回执和独立运行证据，入库仍走原 `talk_finalize finish`。
 
 ## 杂谈终审注入房间上下文与同期非弹幕事件
 
@@ -1060,3 +1088,12 @@
 - 已发布场次的身份回填只产出一份送礼汇总：数仓解出的账号显示最新非打码昵称，包括只在其他场次露出过的昵称；未解出的事件保持采集原样，汇总里沿用原有的打码昵称或合计行。公开 HTML、公开 JSON 和本地网关渲染同一份内容。上一节的私网替换路径及两项配置随之取消。
 - 人工归属进入同一份汇总；文件无效时记录警告并按自动归属继续。旧规则生成的待发布候选不续跑。
 - 打码昵称来自未登录的采集连接：采集端拿不到 UID 和完整昵称，观众并没有选择匿名，因此不再对公开页单独收紧。`docs/prd.md`、`docs/formulation.md` 与数仓、数据口径两份 skill 中把打码写成观众匿名行为的措辞已同步改正。
+# 数仓回填统一遍历与并行化（2026-12-08）
+
+- `warehouse backfill-pages` 一次遍历同时路由两类场次：`local_only=true` 走本地看板回填，已发布场次（`local_only=false` 且配置 remote/url）走远程发布分支；配置缺失或损坏计入 `skipped_local_entry_error`。远程分支沿用同一条解析管线：礼物叠加之后追加匿名弹幕 CRC32 实名叠加（不影响礼物汇总，仅保持口径一致），并补齐 `_load_crc_index`。
+- 未处理优先：有 freshness 收据的场次排进轮转，无收据的场次排最前，新场次不再等待轮转位置。freshness 关闭时保持纯轮转语义。
+- 新增 `--workers N`（默认 1）：多进程并行处理场次。父进程先写好 freshness `key.json`（`ensure_key`）再派生 worker；断点只对已有收据的场次推进。远程发布的异常按场次容错计入 `remote_failed`，本地写回回滚的 `ValueError` 仍整轮上抛。
+- `_SummaryInput` 重构为单遍扫描 `fingerprint_and_source(decode=)`：warm 路径 `decode=False` 只做字节哈希不解码，freshness 未失效时不再付出 json 解析代价；失效或冷路径同遍完成哈希与解码。指纹字节流与旧实现完全一致（SQL 顺序 raw→items）。
+- 解码改用 orjson（`json_loads`，解析失败或未安装时退回标准库）；所有身份/指纹编码仍用标准库 `json.dumps` 保证字节稳定。依赖加入 pyproject。
+- 测试：五硬边界测试改为统一遍历语义（远程场次拦截 `_apply` 与候选校验，dry-run 计 `would_publish`、execute 计 `published`）；freshness 测试改为断言 warm 路径零解码（patch `json_loads`）；新增并行 worker 回归（updated/fresh 一致、key.json 先建）。全量 pytest 1696 通过，ruff 通过。
+- 评审修复：独立通道 `backfill-remote-pages` 的字典加载器补齐 CRC 索引（4 元组）；统一通道恢复共享发布目的地预扫描守卫（`skipped_shared_destination`，两个测试场次同目的地全部保守跳过）；远程场次归入轮转类，不占未处理前排；断点指针只在轮转类前缀全部确认完成后推进（并行乱序完成不再跳过未处理场次）；无礼物场次指纹回到旧实现的全空输入哈希（旧收据不集体失效）；`ensure_key` 仅 execute 模式调用，避免 dry-run 与执行轮竞争写 key.json。串行路径复用 `_ReadRun.reader` 缓存、并行 worker 在初始化时一次性加载身份字典，消除每场重建字典的全表扫描。

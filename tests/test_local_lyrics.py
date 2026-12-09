@@ -50,7 +50,8 @@ def test_agent_uses_files_not_preselected_lyrics_and_children_cannot_register(tm
     assert '优先可信' in realtime and '不再例行联网' in realtime
     assert '确认与本场实际唱词匹配' in realtime
     assert '子任务只在自己的result' in final
-    assert '总协调统一执行登记' in final
+    assert 'song_sources（title、work_id）' in final
+    assert '按work_id在本场歌词库索引解析source' in final
     assert agent_prompt({'lyric_library': str(tmp_path / 'absent')}) == ''
     with pytest.raises(ValueError):
         library_root({'lyric_library': 'relative'})

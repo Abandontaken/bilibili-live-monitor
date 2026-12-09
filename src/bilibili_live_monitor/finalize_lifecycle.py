@@ -1,4 +1,5 @@
 """终审生命周期：程序接续idle协调、完成后有界排空；不依赖agent临时定时脚本。"""
+import fcntl
 import json
 import subprocess
 from pathlib import Path
@@ -61,17 +62,29 @@ def drain(config, state, session, now, *, key='final_cleanup', children=True):
     return stop_ai(config, session, children=children)
 
 
-def supervise(config, state, session, root, now, *, key='coordinator_watch', actionable=None):
+def supervise_talk(config, state, session, root, now):
+    if config.get('final_subagent') != AGY_BACKEND:
+        return supervise(config, state, session, root, now)
+    with (Path(root) / 'wake.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return supervise(config, state, session, root, now)
+
+
+def supervise(config, state, session, root, now, *, key='coordinator_watch', actionable=None, self_wake=False,
+              legacy_auto=None):
     """锁由runner/watch持有。先落发送意图；结果不明只对账，绝不盲目重投。"""
     from .session_budget import check_budget
     if not session:
         return
     root = Path(root)
     watch = state.setdefault(key, {'last_wake_at': now, 'attempts': 0})
-    journal = root / 'supervision.json'
+    journal = root / ('self_supervision.json' if legacy_auto is not None else 'supervision.json')
     if journal.exists():
         watch = json.loads(journal.read_text())
         state[key] = watch
+    if legacy_auto is not None:
+        watch['attempts'] = legacy_auto['attempts']
+        watch['last_wake_at'] = max(watch['last_wake_at'], legacy_auto['last_wake_at'])
     if watch.get('pending_marker'):
         if not ai_control(config, 'submitted', session=session, marker=watch['pending_marker']):
             watch['delivery'] = 'unknown'
@@ -85,7 +98,7 @@ def supervise(config, state, session, root, now, *, key='coordinator_watch', act
     interval = CRM_WAKE_INTERVAL if crm else WAKE_INTERVAL
     if now - watch['last_wake_at'] < interval:
         return
-    if now - watch.get('last_check_at', -float('inf')) < (interval if crm else 60):
+    if not self_wake and now - watch.get('last_check_at', -float('inf')) < (interval if crm else 60):
         return
     watch['last_check_at'] = now
     ready, dispatchable, capacity = actionable() if by_action else ([], [], 0)
@@ -103,7 +116,7 @@ def supervise(config, state, session, root, now, *, key='coordinator_watch', act
         atomic_json(journal, watch)
         return
     check_budget(config, state)
-    if ((crm and not native) or not by_action) and watch['attempts'] >= (CRM_MAX_WAKES if crm else MAX_WAKES):
+    if not self_wake and ((crm and not native) or not by_action) and watch['attempts'] >= (CRM_MAX_WAKES if crm else MAX_WAKES):
         watch['delivery'] = 'wake_limit_reached'
         atomic_json(journal, watch)
         return
@@ -126,7 +139,8 @@ def supervise(config, state, session, root, now, *, key='coordinator_watch', act
         for action in eligible:
             action_wakes[action] = [*action_wakes.get(action, []), now]
         watch['action_wakes'] = action_wakes
-    marker = f'FINALIZE_RESUME:{root.name}:{watch["attempts"] + 1}'
+    marker = (f'FINALIZE_SELF_RESUME:{root.name}:{watch.get("self_attempts", 0) + 1}' if self_wake
+              else f'FINALIZE_RESUME:{root.name}:{watch["attempts"] + 1}')
     finish_steps = ('逐人核对引用归属和previous保留，按原audience_crm finish合同收尾；禁止音乐merge/corrections'
                     if key == 'audience_watch' else
                     '仅按原talk_finalize finish合同收尾；禁止音乐merge/corrections'
@@ -164,13 +178,20 @@ def supervise(config, state, session, root, now, *, key='coordinator_watch', act
     if by_action and (uses_cli or native):
         review_line += ('\n本次仅处理以下到期待办（末段 token 用于区分尝试，分片序号补零）：'
                         + ', '.join(eligible) + '。不派发或重试清单以外的分片，不重试回执不明的派发。')
-    prompt = root / 'resume_prompt.md'
+    prompt = root / ('self_resume_prompt.md' if legacy_auto is not None else 'resume_prompt.md')
+    wake_help = ''
+    if root.name == 'talk_finalize' and config.get('final_subagent') == AGY_BACKEND:
+        from .talk_wake import instructions
+        plan = json.loads((root / 'plan.json').read_text())
+        wake_help = instructions(config, plan['id'], session,
+                                 final_auto=watch['attempts'] + int(not self_wake) >= MAX_WAKES)
     prompt.write_text(f'''{marker}
 继续原终审计划 {root / 'plan.json'}。读取本目录原prompt.md及instructions（如有），{review_line}不要重跑成功片，不手写completed，不改原稿、边界或URL。
-程序负责回访，不创建定时任务；busy时无需自行排timer。证据不足保留未知，不等待操作者作可逆的技术判断。真实不可恢复阻塞明确报告。
+{wake_help or '程序负责回访，不创建定时任务；busy时无需自行排timer。'}证据不足保留未知，不等待操作者作可逆的技术判断。真实不可恢复阻塞明确报告。
 ''')
-    watch.update(last_wake_at=now, attempts=watch['attempts'] + 1,
-                 pending_marker=marker, delivery='sending')
+    counter = 'self_attempts' if self_wake else 'attempts'
+    watch[counter] = watch.get(counter, 0) + 1
+    watch.update(last_wake_at=now, pending_marker=marker, delivery='sending')
     atomic_json(journal, watch)
     try:
         result = subprocess.run([config['opencode_python'], '-m', 'opencode_skill', 'append',
@@ -181,7 +202,8 @@ def supervise(config, state, session, root, now, *, key='coordinator_watch', act
         watch.update(delivery='unknown', error=type(error).__name__)
         atomic_json(journal, watch)
         return
-    (root / 'resume_handoff.log').write_text(result.stdout + result.stderr)
+    (root / ('self_resume_handoff.log' if legacy_auto is not None else 'resume_handoff.log')).write_text(
+        result.stdout + result.stderr)
     # ACK只代表交接，下一轮读取同会话marker核验送达。
     watch['delivery'] = 'handoff_accepted' if result.returncode == 0 else 'unknown'
     atomic_json(journal, watch)

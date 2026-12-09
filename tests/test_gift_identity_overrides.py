@@ -74,7 +74,7 @@ def test_override_reaches_the_published_page_and_invalid_files_do_not_block(tmp_
     monkeypatch.setattr(backfill, '_apply', capture)
 
     def run():
-        return backfill._session(tmp_path, tmp_path / 'warehouse.db', lambda: ({}, {}, {}), True, target, fallbacks)
+        return backfill._session(tmp_path, tmp_path / 'warehouse.db', lambda: ({}, {}, {}, {}), True, target, fallbacks)
 
     assert run() == 'published'
     doc = {'schema_version': 1, 'room_id': '1', 'session_start': start, 'cutoff': end,

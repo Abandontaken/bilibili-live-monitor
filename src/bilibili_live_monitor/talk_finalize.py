@@ -44,9 +44,9 @@ def _plan_id(config, windows, cutoff, chat, *, version=PLAN_VERSION):
     return digest(body)
 
 
-def _frozen_input_with_source(config):
+def _frozen_input_with_source(config, *, require_nonblank=False):
     windows, cutoff, source = _input(config)
-    if not windows:
+    if not windows or (require_nonblank and not any(window['text'].strip() for window in windows)):
         raise ValueError('没有可精修的本场转写')
     lower = epoch(config['start_utc'])
     plan_path = Path(config['workspace']) / 'talk_finalize' / 'plan.json'
@@ -123,7 +123,8 @@ def prepare(config):
             raise ValueError('杂谈冻结输入已变化')
         return plan
     use_local_patches = local_patches_enabled(config)
-    ident, windows, chat, cutoff, wh_used, session_source = _frozen_input_with_source(config)
+    # New plans need actual text; existing plan inputs and fingerprints stay unchanged.
+    ident, windows, chat, cutoff, wh_used, session_source = _frozen_input_with_source(config, require_nonblank=True)
     room_context = extract_room_context(config, session_source)
     max_windows = config.get('talk_shard_max_windows', 18)
     if type(max_windows) is not int or max_windows < 1:
@@ -357,6 +358,11 @@ input.danmaku是同场同期弹幕（m:ID），input.events是同场同期送礼
 最终运行{command}，程序会验证全部原文指纹和覆盖，并用单事务把带原文、时间及校正版的版本化记录写入数据库；不能自己编写SQL绕过验证。
 成功后报告“杂谈精修已入库，等待程序发布”，不把入库当发布完成。禁止定时任务、外发消息、歌曲分类或歌曲终审。不修改plan/input或完成凭证。
 '''
+    if config.get('final_subagent') == AGY_BACKEND:
+        from .talk_wake import instructions
+        prompt = prompt.replace('不轮询、不 sleep、不设定时任务', '不轮询、不 sleep；等待 CLI 退出时可用下文专用自约入口')
+        prompt = prompt.replace('禁止定时任务、外发消息', '除下文专用回访入口外禁止定时任务；禁止外发消息')
+        prompt += '\n' + instructions(config, plan['id'], session)
     dispatch({**config, 'model': config.get('final_model', config['model'])},
              session, prompt, root, on_handoff)
 

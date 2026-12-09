@@ -202,11 +202,13 @@ def advance(config, state, now):
     if phase == 'offline_review':
         if talk_final:
             from . import talk_finalize
+            if not state.get('finalize_submitted'):
+                # Validate/freeze input before allocating an OpenCode session.
+                plan = talk_finalize.prepare(config)
             if not state.get('final_session'):
                 state['final_session'] = ensure_ai(config, 'talk_finalize')
                 return
             if not state.get('finalize_submitted'):
-                plan = talk_finalize.prepare(config)
                 if state.get('finalize_sending'):
                     if not ai_control(config, 'submitted', session=state['final_session'], marker='FINALIZE_PLAN:' + plan['id']):
                         raise RuntimeError('杂谈终审发送回执未确认，不重复提交')
@@ -227,8 +229,8 @@ def advance(config, state, now):
             if talk_finalize.complete(config):
                 state['stage'] = 'finalizing'
             else:
-                from .finalize_lifecycle import supervise
-                supervise(config, state, state['final_session'], workspace / 'talk_finalize', now)
+                from .finalize_lifecycle import supervise_talk
+                supervise_talk(config, state, state['final_session'], workspace / 'talk_finalize', now)
             return
         if not state.get('final_session'):
             state['final_session'] = ensure_ai(config, 'finalize')

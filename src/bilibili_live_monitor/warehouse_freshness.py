@@ -69,6 +69,15 @@ class Freshness:
     def _path(self, session):
         return self.directory / (digest([self.namespace, str(session.resolve())]) + '.json')
 
+    def receipt_path(self, session):
+        return self._path(session)
+
+    def ensure_key(self):
+        # 并行启动前由父进程调用，避免多个 worker 竞争写 key.json。
+        if not self.has_key:
+            write_private_json(self.secret_path, self.secret)
+            self.has_key = True
+
     def _token(self, key):
         return hmac.digest(self.key, encoded(key), 'sha256').hex()
 
