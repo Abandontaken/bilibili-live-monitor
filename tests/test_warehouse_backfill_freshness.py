@@ -121,8 +121,12 @@ def test_failed_verify_and_corrupt_receipt_never_skip(archive, monkeypatch):
     assert record.read_text() == '{'
 
 
-def test_linked_legacy_crc_matches_full_source_and_invalidates(archive):
-    source, warehouse, page, _, run = archive
+@pytest.mark.parametrize('cache_evidence', [False, True])
+def test_linked_legacy_crc_matches_full_source_and_invalidates(archive, monkeypatch, cache_evidence):
+    source, warehouse, page, cache, run = archive
+    if cache_evidence:
+        (cache / 'evidence-v1').mkdir(mode=0o700)
+        monkeypatch.setattr(bf, '_EVIDENCE_MIN_RAW', 0)
     config_path = page / 'config.json'
     config = json.loads(config_path.read_text())
     config['warehouse_database'] = str(warehouse)
@@ -138,6 +142,13 @@ def test_linked_legacy_crc_matches_full_source_and_invalidates(archive):
     assert run(execute=True)['counts']['updated'] == 1
     assert run()['counts']['fresh'] == 1
     _insert_identity(warehouse, 1234, '1' * 32, crc, '甲')  # 缺失 -> 已知
+    if cache_evidence:
+        slot, = (cache / 'evidence-v1').glob('*.cache')
+        before = slot.read_bytes()
+        with monkeypatch.context() as m:
+            m.setattr(bf, 'json_loads', lambda *_: pytest.fail('命中证据缓存后应跳过原报文解码'))
+            assert run()['counts']['unchanged'] == 1
+        assert slot.read_bytes() == before  # dry-run 保持只读
     assert run(execute=True)['counts']['unchanged'] == 1
     _insert_identity(warehouse, 1235, '2' * 32, crc, '乙')  # 唯一 -> 歧义
     assert run(execute=True)['counts']['unchanged'] == 1
@@ -149,6 +160,8 @@ def test_linked_legacy_crc_matches_full_source_and_invalidates(archive):
         # linked 模式先叠加再裁剪；故后续同房证据也必须参与失效。
         _insert_timeline_gift(db, '123', START + 200, author='未来', event_id='later', sender_uid='1234')
     assert run(execute=True)['counts']['unchanged'] == 1
+    if cache_evidence:
+        assert slot.read_bytes() != before  # 同房后续证据改变完整指纹，重建而非复用旧索引
     from bilibili_live_monitor.live_share_control import source_at_cutoff
     from bilibili_live_monitor.warehouse import open_readonly_sqlite
 
