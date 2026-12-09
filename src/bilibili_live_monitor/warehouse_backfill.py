@@ -43,6 +43,7 @@ from .warehouse import (
     open_readonly_sqlite,
     utc_now_iso,
 )
+from .warehouse_evidence import EvidenceCache
 from .warehouse_freshness import Freshness, digest, encoded, trace, write_private_json
 from .warehouse_protocol import (
     clean_uname,
@@ -158,9 +159,11 @@ def overlay_session_gift_identities(
     uid_by_md5: dict[str, int],
     uid_by_unique_face: dict[str, int],
     blind_box_assignments: dict[tuple[str, int], int] | None = None,
+    *,
+    evidence=None,
 ) -> tuple[dict[str, Any], dict[str, int]]:
     """在内存副本上用全局身份字典消解本场礼物事件，绝不改动源数据。"""
-    clues = extract_raw_gift_clues(source.get('raw', []))
+    clues = extract_raw_gift_clues(source.get('raw', [])) if evidence is None else evidence
     by_tid_batch: dict[tuple[str, int], dict[str, Any]] = clues['by_tid_batch']
     unused_fallbacks = [g for g in clues['all_gifts'] if not g.get('tid')]
 
@@ -359,14 +362,7 @@ def _is_mystery_danmaku_info(info: list[Any]) -> bool:
     return False
 
 
-def overlay_session_danmaku_identities(
-    source: dict[str, Any],
-    users_by_uid: dict[int, str | None],
-    uids_by_crc32: dict[str, list[int]],
-) -> tuple[dict[str, Any], dict[str, int]]:
-    """在内存副本上用全局 CRC32 字典消解匿名弹幕事件，绝不改动源数据。"""
-    import hashlib
-
+def _danmaku_evidence(source):
     clues_by_source_key: dict[str, tuple[str, bool]] = {}
     clues_by_ts_text: dict[tuple[int, str], list[str]] = {}
     for entry in source.get('raw', []):
@@ -397,6 +393,18 @@ def overlay_session_danmaku_identities(
             else:
                 ts_sec = int(epoch(received_utc))
             clues_by_ts_text.setdefault((ts_sec, text), []).append(crc)
+    return clues_by_source_key, clues_by_ts_text
+
+
+def overlay_session_danmaku_identities(
+    source: dict[str, Any],
+    users_by_uid: dict[int, str | None],
+    uids_by_crc32: dict[str, list[int]],
+    *,
+    evidence=None,
+) -> tuple[dict[str, Any], dict[str, int]]:
+    """在内存副本上用全局 CRC32 字典消解匿名弹幕事件，绝不改动源数据。"""
+    clues_by_source_key, clues_by_ts_text = _danmaku_evidence(source) if evidence is None else evidence
 
     counters = {'resolved_uid_danmaku': 0, 'ambiguous_danmaku': 0, 'untouched_danmaku': 0}
     new_items = []
@@ -528,6 +536,7 @@ def _atomic_write_bytes(path: Path, content: bytes) -> None:
 
 _GIFT_RAW_COMMANDS = ('COMBO_SEND', 'ONLINE_RANK_V3', 'SEND_GIFT', 'SEND_GIFT_V2',
                       'GUARD_BUY', 'SUPER_CHAT_MESSAGE', 'USER_TOAST_MSG_V2')
+_EVIDENCE_MIN_RAW = 20_000
 
 
 class _SummaryInput:
@@ -628,6 +637,27 @@ def _artifact_basis(session_dir):
     return {name: _file_digest(session_dir / name) for name in _BASIS_FILES}
 
 
+def _pack_evidence(source, start, cutoff):
+    def gift(raw):
+        clues = extract_raw_gift_clues(raw)
+        return [list(clues['by_tid_batch'].items()), [g for g in clues['all_gifts'] if not g.get('tid')]]
+
+    dan_by_key, dan_by_text = _danmaku_evidence(source)
+    return [source['items'], gift(source['raw']), [dan_by_key, list(dan_by_text.items())],
+            gift(scope_source(source, start, cutoff)['raw'])]
+
+
+def _unpack_evidence(packed):
+    def gift(rows):
+        keys, fallback = rows
+        return {'by_tid_batch': {tuple(k): v for k, v in keys}, 'all_gifts': fallback}
+
+    items, full_gift, dan, scoped_gift = packed
+    by_key, by_text = dan
+    return ({'items': items, 'raw': [], 'segments': []}, gift(full_gift),
+            (by_key, {tuple(k): v for k, v in by_text}), gift(scoped_gift))
+
+
 class _ReadRun:
     def __init__(self, stack, warehouse_path):
         self.stack = stack
@@ -707,6 +737,10 @@ def _process_single_session(
             _, _, linked_maps = run.reader(linked_path)
         maps = (*run.maps, *linked_maps)
         _, cutoff = state_at_cutoff(config)
+        cache = EvidenceCache(freshness) if freshness and linked_maps else None
+        if cache is not None and not cache.enabled():
+            cache = None
+        cached = None
         with closing(open_readonly_sqlite(db_path)) as db:
             db.execute('PRAGMA temp_store=MEMORY')
             db.execute('BEGIN')
@@ -724,16 +758,35 @@ def _process_single_session(
                 }
                 if freshness.matches(workspace, basis, maps):
                     return {'status': 'fresh'}
-            _, source = inputs.fingerprint_and_source()
+            if cache is not None:
+                packed = cache.read(workspace, fingerprint, config['start_utc'], cutoff)
+                if packed is not None:
+                    try:
+                        cached = _unpack_evidence(packed)
+                    except (TypeError, ValueError, KeyError):
+                        pass
+                    del packed
+            if cached is None:
+                _, source = inputs.fingerprint_and_source()
+
+        gift_evidence = dan_evidence = scoped_evidence = None
+        if cached is not None:
+            source, gift_evidence, dan_evidence, scoped_evidence = cached
+        elif (cache is not None and execute and len(source['raw']) >= _EVIDENCE_MIN_RAW
+              and any(item.get('identity_status') == 'unresolved' for _, _, item in source['items'])):
+            packed = _pack_evidence(source, config['start_utc'], cutoff)
+            cache.write(workspace, fingerprint, config['start_utc'], cutoff, packed)
+            _, gift_evidence, dan_evidence, scoped_evidence = _unpack_evidence(packed)
+            del packed
 
         tracked, accesses = trace(maps) if freshness else (maps, None)
         if linked_maps and any(item.get('identity_status') == 'unresolved' for _, _, item in source['items']):
             # 与 read_session_source 一样先叠加再裁剪；后续证据可能参与旧礼物推断。
             names, md5, faces, crc = tracked[3:]
-            source, _ = overlay_session_gift_identities(source, names, md5, faces)
-            source, _ = overlay_session_danmaku_identities(source, names, crc)
+            source, _ = overlay_session_gift_identities(source, names, md5, faces, evidence=gift_evidence)
+            source, _ = overlay_session_danmaku_identities(source, names, crc, evidence=dan_evidence)
         source = scope_source(source, config['start_utc'], cutoff)
-        resolved, counters = overlay_session_gift_identities(source, *tracked[:3], assignments)
+        resolved, counters = overlay_session_gift_identities(source, *tracked[:3], assignments, evidence=scoped_evidence)
         # 人工归属与发布分支同源：无效文件按自动归属继续，并计入回退。
         override_fallback = False
         try:
