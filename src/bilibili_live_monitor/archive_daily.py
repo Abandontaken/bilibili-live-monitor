@@ -9,6 +9,7 @@ from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import archive_cold
 from . import recording_archive as archive
 from .archive_media import archived_input, file_stat
 from .live_share import atomic_json
@@ -79,7 +80,8 @@ def process(item, locks, *, trash_originals):
     return result
 
 
-def run(roots, *, execute=False, workers=5, trash_originals=False, report_dir=None, max_files=None):
+def run(roots, *, execute=False, workers=5, trash_originals=False, report_dir=None, max_files=None,
+        cold_ledger=None, cold_volume=None):
     if workers not in range(1, 6) or max_files is not None and max_files < 1:
         raise ValueError('workers只支持1至5；max-files须为正数')
     roots = sorted({Path(root).resolve(strict=True) for root in roots})
@@ -94,6 +96,16 @@ def run(roots, *, execute=False, workers=5, trash_originals=False, report_dir=No
         except BlockingIOError as error:
             raise ArchiveWriterBusy('已有归档作业持锁') from error
         items = plan(roots)
+        cold = Counter()
+        if cold_ledger is not None:
+            ledger = archive_cold.load(cold_ledger)
+            device = (archive_cold.volume_device(cold_volume, ledger['volume_uuid'])
+                      if cold_volume is not None and cold_volume.is_mount() else None)
+            for item in items:
+                state = archive_cold.cold_status(item, ledger, cold_volume, device)
+                if state is not None:
+                    item.update(action='cold_archived', reason=None, warning=False, cold_state=state)
+                    cold[state] += 1
         pending = [item for item in items if item['action'] == 'encode'
                    or trash_originals and item['action'] == 'archived' and Path(item['source']).is_file()
                     and not archive.original_retained(item['source'])]
@@ -104,6 +116,8 @@ def run(roots, *, execute=False, workers=5, trash_originals=False, report_dir=No
                    'retained_warnings': sum(bool(item.get('warning')) for item in items if item['action'] == 'skip'),
                    'planned': len(pending), 'source_bytes': sum(item['source_stat']['size'] for item in pending),
                    'duration_seconds': sum(item.get('duration') or 0 for item in pending)}
+        if cold_ledger is not None:
+            summary['cold_storage'] = dict(cold)
         if not execute:
             return {**summary, 'items': items, 'results': []}
         report_dir = Path(report_dir)
@@ -144,18 +158,23 @@ def main():
     parser.add_argument('--execute', action='store_true')
     parser.add_argument('--report-dir', type=Path)
     parser.add_argument('--max-files', type=int)
+    parser.add_argument('--cold-ledger', type=Path)
+    parser.add_argument('--cold-volume', type=Path)
     args = parser.parse_args()
     if args.execute:
         from .deployment import require_running
         require_running('archive', new_work=True)
     try:
         result = run(args.sessions_root, execute=args.execute, workers=args.workers,
-                     trash_originals=args.trash_originals, report_dir=args.report_dir, max_files=args.max_files)
+                     trash_originals=args.trash_originals, report_dir=args.report_dir, max_files=args.max_files,
+                     cold_ledger=args.cold_ledger, cold_volume=args.cold_volume)
     except ArchiveWriterBusy:
         print(json.dumps({'skipped': True, 'reason': 'archive_writer_busy'}))
         return 0
     print(json.dumps(result, ensure_ascii=False))
-    return 1 if any(row['status'] == 'failed' for row in result['results']) else 0
+    cold = result.get('cold_storage', {})
+    return 1 if (any(row['status'] == 'failed' for row in result['results'])
+                 or cold.get('missing') or cold.get('mismatch')) else 0
 
 
 if __name__ == '__main__':
