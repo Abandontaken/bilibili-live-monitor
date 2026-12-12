@@ -332,30 +332,17 @@ def render_snapshot(snapshot: dict, *, navigation=None) -> str:
     footer = ('绿色：歌曲相关片段；其他内容不着色；灰色：暂无内容记录。'
               '<section id="followups"><h2>灯牌与盲盒点歌跟进</h2><ul>' +
               (followups or '<li>暂无灯牌或盲盒点歌记录</li>') + '</ul></section>')
-    from .activity_table import row_views
-    rows = []
-    activity_rows = snapshot.get('activity_summary', [])
-    for item, (period, title, hidden) in zip(activity_rows, row_views(snapshot, activity_rows), strict=True):
-        song_attr = f' data-song-catalog-title="{esc(title)}"' if item['kind'] == 'song' else ''
-        change = item['followers_change']
-        fans = '—' if change is None else f'{change:+d}' if change else '0'
-        count = str(item['gift_count']) + ('+' if item['gift_count_unknown'] else '')
-        users = ('—' if item.get('gift_users') is None else
-                 str(item['gift_users']) + ('+' if item.get('gift_users_unknown_events') else ''))
-        amount = (f'{item["gift_value_yuan"]:.2f}' if item.get('gift_value_yuan') is not None else '—') + ('+' if item['gift_amount_unknown'] else '')
-        state = {'complete': '', 'collecting': '统计中', 'partial': '尾窗未满'}[item['status']]
-        row_attr = ' hidden' if hidden else ''
-        rows.append(f'<tr{row_attr}><td>{period}</td>'
-                    f'<td{song_attr}>{esc(title)}</td><td>{fans}</td><td>{count}</td><td>{users}</td><td>{amount}</td><td>{state}</td></tr>')
+    from .activity_table import render_rows
+    rows = render_rows(snapshot, snapshot.get('activity_summary', []))
     from .activity_reconciliation import render_reconciliation
     reconciliation = (render_reconciliation(snapshot['activity_reconciliation'])
                       if snapshot.get('activity_reconciliation') else '')
-    footer += ('<section id="activity-summary" data-activity-display="2"><h2>歌曲与杂谈</h2>' + reconciliation +
+    footer += ('<section id="activity-summary" data-activity-display="3"><h2>歌曲与杂谈</h2>' + reconciliation +
                '<p>按礼物发生时间归入互不重叠的区间，每笔仅计一次。'
-               '表格省略所有指标均为零的亚秒级空缺。涨粉为区间内观测净变化；盲盒按抽中礼物面值统计，非主播实收。'
+               '同一首歌跨过空白的亚秒级缺口时共用标题，各行仍按实际覆盖统计。涨粉为区间内观测净变化；盲盒按抽中礼物面值统计，非主播实收。'
                '“+”表示另有金额或数量未知的礼物。</p><div class="activity-table"><table>'
                '<thead><tr><th>时间段</th><th>内容</th><th>涨粉</th><th>礼物数</th><th>送礼人数</th><th>金额（元）</th><th>状态</th></tr></thead>'
-               '<tbody>' + (''.join(rows) or '<tr><td colspan="7">暂无已识别的内容片段</td></tr>') +
+               '<tbody>' + rows +
                '</tbody></table></div></section>')
     if snapshot.get('content_mode') == 'talk':
         footer = ''

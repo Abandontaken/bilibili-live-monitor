@@ -1,9 +1,11 @@
 """单场看板的无外发初始化、来源登记、本地重建与验收入口。"""
 import html
 import json
+import logging
 import math
 import re
 import secrets
+import sqlite3
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -121,10 +123,18 @@ def initialize(args, *, resume=False):
             'published': False, 'started': False}
 
 
+def session_cutoff(config, state):
+    return min(state.get('cutoff', state.get('last_live_at', epoch(config['start_utc']))), config['deadline'])
+
+
+def frozen_identity(state):
+    return bool(state.get('stop_intent') or state.get('phase') == 'completed')
+
+
 def state_at_cutoff(config):
     workspace = Path(config['workspace'])
     state = json.loads((workspace / 'state.json').read_text())
-    cutoff = min(state.get('cutoff', state.get('last_live_at', epoch(config['start_utc']))), config['deadline'])
+    cutoff = session_cutoff(config, state)
     if cutoff < epoch(config['start_utc']):
         raise ValueError('冻结上界早于本场开播')
     return state, cutoff
@@ -133,12 +143,14 @@ def state_at_cutoff(config):
 def source_at_cutoff(config):
     state, cutoff = state_at_cutoff(config)
     options = {'end': iso(cutoff + 1)} if config.get('_skip_talk_revisions') else {}
+    if config.get('warehouse_database') and not config.get('_raw_identity_source'):
+        options.update(identity_cutoff=cutoff, frozen=frozen_identity(state))
     source = scope_source(read_session_source(config, **options),
                            config['start_utc'], cutoff)
     return state, cutoff, source
 
 
-def read_session_source(config, *, end='9999'):
+def read_session_source(config, *, end='9999', identity_cutoff=None, frozen=False):
     options = {'end': end} if end != '9999' else {}
     inputs_only = config.get('_talk_validation_only', False)
     if inputs_only:
@@ -147,12 +159,26 @@ def read_session_source(config, *, end='9999'):
     wh_db = config.get('warehouse_database')
     # Identity resolution feeds both gift summaries and follow-up attribution.
     # Publication mode governs delivery, not which evidence the session can use.
-    if not inputs_only and wh_db and Path(wh_db).is_file() and any(
+    recover = not inputs_only and not config.get('_raw_identity_source')
+    if recover and wh_db and Path(wh_db).is_file() and any(
         isinstance(item, dict) and item.get('identity_status') == 'unresolved'
         for _, _, item in source.get('items', [])
     ):
         from .warehouse_backfill import overlay_session_identities_from_warehouse
-        source, _ = overlay_session_identities_from_warehouse(source, Path(wh_db), config=config)
+        try:
+            source, _ = overlay_session_identities_from_warehouse(
+                source, Path(wh_db), config=config, cutoff=identity_cutoff, live_cache=not frozen,
+            )
+        except (OSError, sqlite3.Error):
+            if frozen:
+                raise
+            logging.getLogger(__name__).warning('数仓身份暂不可用，保留采集身份', exc_info=True)
+    if recover and frozen and identity_cutoff is not None:
+        from .gift_identity_overrides import apply_gift_identity_overrides
+        try:
+            source = apply_gift_identity_overrides(source, config, identity_cutoff)
+        except (OSError, ValueError, KeyError, TypeError):
+            logging.getLogger(__name__).warning('忽略无效的人工礼物归属', exc_info=True)
     if config.get('offline_segments'):
         path = Path(config['offline_segments']).resolve()
         if not path.is_relative_to(Path(config['workspace']).resolve()) or 'public' in path.parts:

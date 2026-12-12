@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo
 
 from . import warehouse_backfill as local_backfill
 from .activity_summary import render_gifters
-from .activity_table import row_views
+from .activity_table import render_rows, row_views
 from .gift_identity_overrides import OVERRIDE_FILE, apply_gift_identity_overrides
 from .live_share import atomic_json
 from .live_share_control import load_config, source_at_cutoff, verify_snapshot
@@ -162,7 +162,7 @@ def _apply(config, workflow, pending, transaction):
 
 
 def _replace_section(page, section_id, transform):
-    pattern = re.compile(r'(<section id="' + section_id + r'"(?: data-activity-display="2")?>).*?</section>', re.S)
+    pattern = re.compile(r'(<section id="' + section_id + r'"(?: data-activity-display="[23]")?>).*?</section>', re.S)
     result, count = pattern.subn(lambda match: transform(match.group()), page)
     if count != 1:
         raise ValueError('页面汇总区块不存在或重复')
@@ -199,6 +199,11 @@ def _update_html(page, previous, gifts, activity):
         if table is None:
             raise ValueError('页面缺少活动表')
         old_rows = previous['activity_summary']
+        if section.startswith('<section id="activity-summary" data-activity-display="3">'):
+            if table[1] != render_rows(previous, old_rows):
+                raise ValueError('页面和快照的区间表不一致')
+            lo, hi = table.span(1)
+            return section[:lo] + render_rows(previous, activity) + section[hi:]
         modern = section.startswith('<section id="activity-summary" data-activity-display="2">')
         old_views = row_views(previous, old_rows) if modern else ((*_period_title(r), False) for r in old_rows)
         new_views = (row_views(previous, ({**old, **new} for old, new in zip(old_rows, activity, strict=True)))
@@ -292,7 +297,7 @@ def _session(workspace, warehouse, dictionary, execute, target, fallbacks=None):
             _apply(config, workflow, pending, transaction)
             return 'published'
         assert_distinct_warehouse_path(warehouse, [Path(config['database'])])
-        _, cutoff, source = source_at_cutoff(config)
+        _, cutoff, source = source_at_cutoff({**config, '_raw_identity_source': True})
         assignments = _load_blind_box_assignments(warehouse, config, cutoff)
         if assignments is None:
             return 'skipped_warehouse_window_mismatch'

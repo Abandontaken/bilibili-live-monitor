@@ -161,7 +161,7 @@ def test_modes_validate_before_apply(fields):
 def test_live_build_applies_talk_mode_before_render(tmp_path, monkeypatch):
     from bilibili_live_monitor import live_share_watch as watch
     config={'workspace':str(tmp_path),'room_id':'123456','content_mode':'talk',
-            'start_utc':iso(100),'label':'测试'}
+            'start_utc':iso(100),'deadline':300,'label':'测试'}
     monkeypatch.setattr(watch,'read_session_source',lambda c: {'items':[],'segments':[],'raw':[]})
     monkeypatch.setattr(watch,'verified_titles',lambda p: ())
     api={'rooms':[{'room_id':'123456','recorded_seconds':0,'recording_bytes':0,
