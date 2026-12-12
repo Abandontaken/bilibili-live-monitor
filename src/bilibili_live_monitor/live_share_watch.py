@@ -20,7 +20,12 @@ from bilibili_live_monitor.live_share import (
     iso,
     scope_source,
 )
-from bilibili_live_monitor.live_share_control import load_config, read_session_source
+from bilibili_live_monitor.live_share_control import (
+    frozen_identity,
+    load_config,
+    read_session_source,
+    session_cutoff,
+)
 from bilibili_live_monitor.session_snapshot import build_snapshot, write_snapshot
 from bilibili_live_monitor.song_sources import verified_titles
 from bilibili_live_monitor.transcript_corrections import correction_context, correction_prompt, review_window
@@ -74,8 +79,9 @@ def publish(config, destination):
 
 
 def build(config, state, platform, api_state, now, upload=True):
-    source = read_session_source(config)
-    cutoff = state.get('cutoff', state.get('last_live_at', epoch(config['start_utc'])))
+    cutoff = session_cutoff(config, state)
+    source = (read_session_source(config, identity_cutoff=cutoff, frozen=frozen_identity(state))
+              if config.get('warehouse_database') else read_session_source(config))
     source = scope_source(source, config['start_utc'], cutoff)
     room = next(r for r in api_state['rooms'] if r['room_id'] == config['room_id'])
     old = state.get('last_recording', {})
@@ -300,7 +306,10 @@ def main():
             with (Path(config['workspace']) / 'state.lock').open('a') as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 state = json.loads(path.read_text())
-                ai_once(config, state, read_session_source(config), time.time())
+                cutoff = session_cutoff(config, state)
+                source = (read_session_source(config, identity_cutoff=cutoff, frozen=frozen_identity(state))
+                          if config.get('warehouse_database') else read_session_source(config))
+                ai_once(config, state, source, time.time())
                 atomic_json(path, state)
         else:
             with (Path(config['workspace']) / 'publisher.lock').open('a') as lock:
