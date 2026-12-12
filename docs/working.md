@@ -1102,3 +1102,6 @@
 - 解码改用 orjson（`json_loads`，解析失败或未安装时退回标准库）；所有身份/指纹编码仍用标准库 `json.dumps` 保证字节稳定。依赖加入 pyproject。
 - 测试：五硬边界测试改为统一遍历语义（远程场次拦截 `_apply` 与候选校验，dry-run 计 `would_publish`、execute 计 `published`）；freshness 测试改为断言 warm 路径零解码（patch `json_loads`）；新增并行 worker 回归（updated/fresh 一致、key.json 先建）。全量 pytest 1696 通过，ruff 通过。
 - 评审修复：独立通道 `backfill-remote-pages` 的字典加载器补齐 CRC 索引（4 元组）；统一通道恢复共享发布目的地预扫描守卫（`skipped_shared_destination`，两个测试场次同目的地全部保守跳过）；远程场次归入轮转类，不占未处理前排；断点指针只在轮转类前缀全部确认完成后推进（并行乱序完成不再跳过未处理场次）；无礼物场次指纹回到旧实现的全空输入哈希（旧收据不集体失效）；`ensure_key` 仅 execute 模式调用，避免 dry-run 与执行轮竞争写 key.json。串行路径复用 `_ReadRun.reader` 缓存、并行 worker 在初始化时一次性加载身份字典，消除每场重建字典的全表扫描。
+# 可发布场次恢复送礼身份
+
+- 单场读取不再把数仓身份恢复限制在纯本地场次。礼物汇总与点歌归属在两种模式下使用同一份恢复后的证据；纯转写验证仍跳过该步骤。

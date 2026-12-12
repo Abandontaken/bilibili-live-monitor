@@ -145,7 +145,9 @@ def read_session_source(config, *, end='9999'):
         options['transcript_inputs_only'] = True
     source = read_source(Path(config['database']), config['room_id'], config['start_utc'], **options)
     wh_db = config.get('warehouse_database')
-    if config.get('local_only') is True and not inputs_only and wh_db and Path(wh_db).is_file() and any(
+    # Identity resolution feeds both gift summaries and follow-up attribution.
+    # Publication mode governs delivery, not which evidence the session can use.
+    if not inputs_only and wh_db and Path(wh_db).is_file() and any(
         isinstance(item, dict) and item.get('identity_status') == 'unresolved'
         for _, _, item in source.get('items', [])
     ):
