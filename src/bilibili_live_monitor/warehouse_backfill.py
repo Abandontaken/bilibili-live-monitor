@@ -460,15 +460,29 @@ def overlay_session_danmaku_identities(
     return {**source, 'items': new_items}, counters
 
 
+_LIVE_IDENTITY_CACHE = {}
+
+
 def overlay_session_identities_from_warehouse(
     source: dict[str, Any],
     warehouse_path: Path,
     *,
     config: dict[str, Any] | None = None,
     cutoff: float | None = None,
+    live_cache: bool = False,
 ) -> tuple[dict[str, Any], dict[str, int]]:
     """同时对匿名场次的礼物（MD5/头像/盲盒）与弹幕（CRC32）做全局数仓身份消解。"""
-    users_by_uid, uid_by_md5, uid_by_unique_face, uids_by_crc32 = _load_full_identity_dictionary(warehouse_path)
+    path = warehouse_path.resolve()
+    now = time.monotonic()
+    cached = _LIVE_IDENTITY_CACHE.get(path) if live_cache else None
+    if cached and now - cached[0] < 120:
+        maps = cached[1]
+    else:
+        maps = _load_full_identity_dictionary(path)
+        if live_cache:
+            _LIVE_IDENTITY_CACHE.clear()
+            _LIVE_IDENTITY_CACHE[path] = (now, maps)
+    users_by_uid, uid_by_md5, uid_by_unique_face, uids_by_crc32 = maps
     blind_box = None
     if config is not None and cutoff is not None:
         try:
